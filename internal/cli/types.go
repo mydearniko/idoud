@@ -39,6 +39,7 @@ const (
 	defaultStreamInitialParallel = 64
 	defaultStreamBodyWrites      = 64
 	defaultDownloadParallel      = 32
+	maxAdaptiveDownloadParallel  = 200
 	defaultRetries               = browserChunkRetryLimit
 	defaultHedgeDelay            = 0 * time.Second
 	// CLI uploads wait for provider durability. Live production traces include
@@ -54,7 +55,10 @@ const (
 	defaultBackoffBase          = browserChunkRetryBaseDelay
 	defaultBackoffMax           = browserChunkRetryMaxDelay
 	defaultMaxUploadBodyWrites  = 96
-	maxResponseBodyBytes        = 1 << 20
+	// Ordinary JSON responses stay tightly bounded. Download plans scale with
+	// range count and use a separate bounded read.
+	maxResponseBodyBytes = 1 << 20
+	maxPlanBodyBytes     = 8 << 20
 )
 
 const (
@@ -134,6 +138,8 @@ type options struct {
 	speedtest             bool
 	download              bool
 	downloadOutput        string
+	downloadStdout        bool
+	downloadStdoutWindow  int64
 	verbose               bool
 	debug                 bool
 }
@@ -152,6 +158,7 @@ type sourceFile struct {
 	uploadTargetSchedule    []int
 	uploadRouteTargets      []uploadRouteTarget
 	uploadFallbackTargets   []uploadRouteTarget
+	uploadAliasTargets      [][]uploadRouteTarget
 	preparedPublicURL       string
 	displayName             string
 	fromStdin               bool
@@ -165,10 +172,12 @@ type uploadRouteTarget struct {
 	rawURL           string
 	parsedURL        *url.URL
 	nodeID           string
+	nodeIndex        int
 	maxParallel      int
 	failoverPriority int
 	fallback         bool
 	master           bool
+	alias            bool
 }
 
 type urlCapture struct {
@@ -257,6 +266,7 @@ type uploader struct {
 	subdomains      *uploadSubdomainPool
 	chunkIPs        *chunkOriginIPSet
 	planMaxParallel int
+	aliasPlan       bool
 	masterFallback  atomic.Bool
 	routeInit       sync.Once
 	routes          *routeCircuitSet

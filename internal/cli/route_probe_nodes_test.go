@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 )
@@ -22,6 +23,39 @@ func newJoiningRouteProbeUploader() (*uploader, chan struct{}, chan struct{}) {
 		})},
 	}
 	return u, releaseJoining, joiningDone
+}
+
+func TestRouteProbeSinglePartUsesOnlyInitialWaveOfScheduledNode(t *testing.T) {
+	u, src := aliasPlan(t, []int{1, 0})
+	src.knownSize = true
+	src.size = 4096
+	hits := make(chan string, len(src.uploadRouteTargets))
+	u.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		hits <- r.URL.Host
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})}
+	u.probeUploadRoutes(context.Background(), src)
+	target, err := u.selectUploadRoute(src, 0)
+	requireNoError(t, err, "select upload route")
+	initial := map[string]struct{}{"b.example": {}, "b1.example": {}}
+	if _, ok := initial[target.parsedURL.Host]; !ok {
+		t.Fatalf("part zero routed to %s, want an initial-wave host %v", target.parsedURL.Host, initial)
+	}
+	for range initial {
+		select {
+		case host := <-hits:
+			if _, ok := initial[host]; !ok {
+				t.Fatalf("probed unexpected host %s in initial wave", host)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("initial scheduled route was not probed")
+		}
+	}
+	select {
+	case host := <-hits:
+		t.Fatalf("healthy node probed deferred sibling %s", host)
+	case <-time.After(30 * time.Millisecond):
+	}
 }
 
 func TestRouteProbeRequiresHealthyAliasPerScheduledPhysicalNode(t *testing.T) {
@@ -175,4 +209,276 @@ func TestRouteProbeBrieflyJoinsAliasesOnlyWhenReadyCapacityIsTooSmall(t *testing
 			t.Fatal("timed-out background alias probe did not finish")
 		}
 	})
+}
+
+func stagedAliasPlan(t *testing.T, schedule []int) (*uploader, *sourceFile) {
+	t.Helper()
+	u, src := aliasPlan(t, schedule)
+	for _, group := range src.uploadAliasTargets {
+		for i := range group {
+			group[i].maxParallel = 1
+		}
+	}
+	u.planMaxParallel = 0
+	u.opts.parallel = len(src.uploadRouteTargets)
+	return u, src
+}
+
+func TestRouteProbeHealthyFirstWaveSkipsDeferredSiblings(t *testing.T) {
+	u, src := stagedAliasPlan(t, []int{0})
+	src.knownSize = true
+	src.size = 8 * u.opts.chunkSize
+	var mu sync.Mutex
+	seen := make(map[string]int)
+	u.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		mu.Lock()
+		seen[req.URL.Host]++
+		mu.Unlock()
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})}
+	u.probeUploadRoutes(context.Background(), src)
+	// The first healthy alias ends the startup barrier; the other first-wave
+	// probe finishes in the background and must not pull in deferred siblings.
+	deadline := time.Now().Add(time.Second)
+	mu.Lock()
+	for time.Now().Before(deadline) && seen["a.example"]+seen["a1.example"] < 2 {
+		mu.Unlock()
+		time.Sleep(time.Millisecond)
+		mu.Lock()
+	}
+	defer mu.Unlock()
+	if seen["a.example"]+seen["a1.example"] != 2 {
+		t.Fatalf("initial probes=%v, want canonical and first sibling once", seen)
+	}
+	if seen["a2.example"] != 0 {
+		t.Fatalf("healthy node probed deferred sibling: %v", seen)
+	}
+}
+
+func TestRouteProbeQuickFailureEscalatesSiblingsWithoutStall(t *testing.T) {
+	u, src := stagedAliasPlan(t, []int{0})
+	src.knownSize = true
+	src.size = 8 * u.opts.chunkSize
+	started := time.Now()
+	deferred := make(chan struct{}, 1)
+	u.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Host {
+		case "a.example", "a1.example":
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
+		case "a2.example":
+			deferred <- struct{}{}
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		default:
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
+		}
+	})}
+	ctx, cancel := context.WithTimeout(context.Background(), routeProbeEscalateAfter/2)
+	defer cancel()
+	u.probeUploadRoutes(ctx, src)
+	select {
+	case <-deferred:
+	case <-time.After(time.Second):
+		t.Fatal("deferred sibling was not probed after both first-tier routes failed")
+	}
+	if elapsed := time.Since(started); elapsed >= routeProbeEscalateAfter {
+		t.Fatalf("quick failure took %s, want escalation before the stalled deadline", elapsed)
+	}
+	target, err := u.selectUploadRoute(src, 0)
+	requireNoError(t, err, "select upload route")
+	if target.rawURL != src.uploadAliasTargets[0][2].rawURL {
+		t.Fatalf("deferred healthy route=%s, want %s", target.rawURL, src.uploadAliasTargets[0][2].rawURL)
+	}
+}
+
+func TestRouteProbeStalledFirstProbeEscalatesAfterDeadline(t *testing.T) {
+	u, src := stagedAliasPlan(t, []int{0})
+	src.knownSize = true
+	src.size = 8 * u.opts.chunkSize
+	stalled := make(chan struct{})
+	deferred := make(chan struct{}, 1)
+	u.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Host {
+		case "a.example":
+			<-req.Context().Done()
+			close(stalled)
+			return nil, req.Context().Err()
+		case "a1.example":
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
+		case "a2.example":
+			deferred <- struct{}{}
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		default:
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
+		}
+	})}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		u.probeUploadRoutes(ctx, src)
+		close(done)
+	}()
+	select {
+	case <-deferred:
+	case <-time.After(routeProbeEscalateAfter + time.Second):
+		t.Fatal("stalled first probe did not escalate to deferred sibling")
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("probe did not become ready from the deferred sibling")
+	}
+	select {
+	case <-stalled:
+		t.Fatal("stalled first probe was cancelled early")
+	default:
+	}
+	cancel()
+	select {
+	case <-stalled:
+	case <-time.After(time.Second):
+		t.Fatal("stalled first probe was not cancelled with the caller")
+	}
+	target, err := u.selectUploadRoute(src, 0)
+	requireNoError(t, err, "select upload route")
+	if target.rawURL != src.uploadAliasTargets[0][2].rawURL {
+		t.Fatalf("deferred route=%s, want %s", target.rawURL, src.uploadAliasTargets[0][2].rawURL)
+	}
+}
+
+func TestRouteProbeLateHealthCannotReopenNewerFailure(t *testing.T) {
+	routes := newRouteCircuitSet()
+	const origin = "https://a.example/file"
+	now := time.Now()
+	pending := routes.probing(origin, now.Add(routeProbeTimeout))
+	routes.failure(origin, http.StatusServiceUnavailable, nil)
+	if routes.probeSuccess(origin, pending) || routes.available(origin, now) {
+		t.Fatal("late health success cleared the newer request failure")
+	}
+	pending = routes.probing(origin, now.Add(routeProbeTimeout))
+	if !routes.probeSuccess(origin, pending) || !routes.available(origin, now) {
+		t.Fatal("a fresh successful probe did not recover the route")
+	}
+}
+
+func TestRouteProbeDeferredSiblingEligibleForSameNodeFailover(t *testing.T) {
+	u, src := stagedAliasPlan(t, []int{0})
+	src.knownSize = true
+	src.size = 8 * u.opts.chunkSize
+	var mu sync.Mutex
+	probed := make(map[string]int)
+	u.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		mu.Lock()
+		probed[req.URL.Host]++
+		mu.Unlock()
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})}
+	u.probeUploadRoutes(context.Background(), src)
+	group := src.uploadAliasTargets[0]
+	// Wait for both first-wave probes to complete without pulling in deferred
+	// siblings; then fail both first-wave circuits and retry on the same node.
+	deadline := time.Now().Add(time.Second)
+	mu.Lock()
+	for time.Now().Before(deadline) && probed[group[0].parsedURL.Host]+probed[group[1].parsedURL.Host] < 2 {
+		mu.Unlock()
+		time.Sleep(time.Millisecond)
+		mu.Lock()
+	}
+	defer mu.Unlock()
+	if probed[group[2].parsedURL.Host] != 0 {
+		t.Fatalf("healthy startup probed deferred sibling: %v", probed)
+	}
+	u.routes.failure(group[0].rawURL, http.StatusServiceUnavailable, nil)
+	u.routes.failure(group[1].rawURL, http.StatusServiceUnavailable, nil)
+	target, err := u.selectUploadRoute(src, 0)
+	requireNoError(t, err, "select deferred upload route")
+	if target.rawURL != group[2].rawURL {
+		t.Fatalf("deferred retry route=%s, want %s", target.rawURL, group[2].rawURL)
+	}
+}
+
+func TestRouteProbeShortTransferWaitsForCanonicalAfterSiblingHealthy(t *testing.T) {
+	u, src := aliasPlan(t, []int{0})
+	src.knownSize = true
+	src.size = u.opts.chunkSize // one part: bounded canonical join applies
+	group := src.uploadAliasTargets[0]
+	releaseCanonical := make(chan struct{})
+	canonicalDone := make(chan struct{})
+	u.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host == group[0].parsedURL.Host {
+			select {
+			case <-releaseCanonical:
+				close(canonicalDone)
+			}
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		u.probeUploadRoutes(ctx, src)
+		close(done)
+	}()
+	select {
+	case <-done:
+		t.Fatal("probe returned before delayed canonical completed")
+	case <-time.After(40 * time.Millisecond):
+	}
+	close(releaseCanonical)
+	select {
+	case <-canonicalDone:
+	case <-time.After(time.Second):
+		t.Fatal("canonical probe did not complete")
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("probe did not finish after canonical completed")
+	}
+	target, err := u.selectUploadRoute(src, 0)
+	requireNoError(t, err, "select upload route")
+	if target.rawURL != group[0].rawURL {
+		t.Fatalf("target=%s, want canonical %s", target.rawURL, group[0].rawURL)
+	}
+}
+
+func TestRouteProbeBothFirstTierHungEscalatesAtDeadline(t *testing.T) {
+	u, src := stagedAliasPlan(t, []int{0})
+	src.knownSize = true
+	src.size = 8 * u.opts.chunkSize
+	group := src.uploadAliasTargets[0]
+	deferred := make(chan struct{}, 1)
+	u.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Host {
+		case group[2].parsedURL.Host:
+			deferred <- struct{}{}
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		default:
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		}
+	})}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		u.probeUploadRoutes(ctx, src)
+		close(done)
+	}()
+	select {
+	case <-done:
+		t.Fatal("probe returned before the stalled deadline")
+	case <-time.After(routeProbeEscalateAfter / 2):
+	}
+	select {
+	case <-deferred:
+	case <-time.After(routeProbeEscalateAfter + time.Second):
+		t.Fatal("two hung first-tier probes did not escalate to deferred sibling")
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("probe did not become ready from the deferred sibling")
+	}
 }

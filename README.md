@@ -28,6 +28,11 @@ go build -trimpath -ldflags="-s -w" -o idoud .
 
 ## Use
 
+`--download-stdout-window SIZE` raises the bounded stdout range window for a
+`--download -O -` transfer (default 512 MiB, allowed 2 MiB..1536 MiB). It sets
+the memory bound for active plus pending ordered ranges; it does not change the
+8 MiB plan body limit or write a payload to disk.
+
 ```bash
 # Upload a file and print its public URL.
 idoud archive.zip
@@ -53,6 +58,11 @@ idoud archive.zip --password secret --download-limit 3
 # Download by public URL or file ID.
 idoud --download https://idoud.cc/AbC123/archive.zip
 idoud --download AbC123 --download-output ./archive.zip
+
+# Stream the verified payload to stdout (no part/checkpoint file is created).
+# Output is raw bytes only; progress and errors go to stderr. A failure may
+# leave a partial stdout stream because it cannot be rewound.
+idoud --download AbC123 --download-output - > archive.zip
 
 # Install the newest release for this operating system and CPU.
 idoud --update
@@ -80,6 +90,10 @@ its existing `--verbose` meaning.
 - Downloads fetch independent byte ranges from the plan's mirrors and write
   directly to a persistent `.idoud.part` file. Re-running the command skips
   verified ranges and atomically promotes the file when complete.
+  `--download-output -` instead writes raw bytes in file order to stdout,
+  with no payload files or checkpoint. It cannot be combined with `--output`,
+  `--json`, or `--resume-timeout`. Progress and errors go to stderr. On failure
+  stdout may already contain a prefix; check the command's exit status.
 - Transfers retry interruptions for 24 hours by default; individual CLI chunk
   requests allow two minutes for durable provider confirmation. Change these
   windows with `--resume-timeout` and `--request-timeout`.

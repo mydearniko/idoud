@@ -10,24 +10,179 @@ import (
 	"time"
 )
 
+// preparedStreamDispatcher owns the worker, final-request and join lifecycle
+// shared by the known-size and unknown-size stdin paths. Each caller keeps its
+// own feed loop: the known path reads exact declared lengths synchronously, the
+// unknown path consumes pipelined scatter-read results.
+type preparedStreamDispatcher struct {
+	u          *uploader
+	ctx        context.Context
+	cancel     context.CancelFunc
+	src        *sourceFile
+	urls       *urlCapture
+	pool       *streamBufferPool
+	adaptive   *adaptiveStreamController
+	jobs       chan preparedChunk
+	errCh      chan error
+	upload     func(context.Context, *sourceFile, preparedChunk, bool, *urlCapture) error
+	wg         sync.WaitGroup
+	finalErrCh chan error
+}
+
+func (u *uploader) newPreparedStreamDispatcher(
+	parent context.Context,
+	src *sourceFile,
+	workers int,
+	queueCap int,
+	upload func(context.Context, *sourceFile, preparedChunk, bool, *urlCapture) error,
+) *preparedStreamDispatcher {
+	ctx, cancel := context.WithCancel(parent)
+	d := &preparedStreamDispatcher{
+		u:      u,
+		ctx:    ctx,
+		cancel: cancel,
+		src:    src,
+		urls:   newURLCapture(src),
+		jobs:   make(chan preparedChunk, queueCap),
+		errCh:  make(chan error, 1),
+		upload: upload,
+	}
+	if workers > 0 {
+		d.adaptive = newAdaptiveStreamController(u, workers, u.opts.chunkSize)
+		d.pool = d.adaptive.pool
+		u.streamAdaptive = d.adaptive
+	} else {
+		d.pool = newStreamBufferPool(int(u.opts.chunkSize), 1, 1)
+	}
+	d.wg.Add(workers)
+	for range workers {
+		go d.worker()
+	}
+	return d
+}
+
+// close cancels the shared context and releases the adaptive controller slot
+// when this dispatcher installed one.
+func (d *preparedStreamDispatcher) close() {
+	d.cancel()
+	if d.adaptive != nil {
+		d.u.streamAdaptive = nil
+	}
+}
+
+func (d *preparedStreamDispatcher) worker() {
+	defer d.wg.Done()
+	for task := range d.jobs {
+		if d.ctx.Err() != nil {
+			d.pool.release(task.buf)
+			return
+		}
+		started := d.adaptive.beginChunk()
+		err := d.upload(d.ctx, d.src, task, false, d.urls)
+		d.adaptive.finishChunk(int64(task.size), started, err == nil)
+		d.pool.release(task.buf)
+		if err != nil {
+			d.fail(err)
+			return
+		}
+	}
+}
+
+// publish keeps the first error without cancelling.
+func (d *preparedStreamDispatcher) publish(err error) {
+	select {
+	case d.errCh <- err:
+	default:
+	}
+}
+
+// fail publishes the first error and cancels the shared context so the feed
+// loop and the other workers stop.
+func (d *preparedStreamDispatcher) fail(err error) {
+	d.publish(err)
+	d.cancel()
+}
+
+// enqueue hands a non-final chunk to the workers, releasing it when the context
+// is already cancelled.
+func (d *preparedStreamDispatcher) enqueue(task preparedChunk) bool {
+	queueWaitStart := time.Now()
+	select {
+	case <-d.ctx.Done():
+		d.pool.release(task.buf)
+		return false
+	case d.jobs <- task:
+		if delta, dbg := time.Since(queueWaitStart), d.u.dbg; dbg != nil {
+			debugRecordDuration(&dbg.queueWaitNanos, &dbg.queueWaitCount, &dbg.queueWaitMaxNanos, delta)
+		}
+		return true
+	}
+}
+
+// startFinal launches the final provider confirmation immediately; it must not
+// wait for older non-final ACKs.
+func (d *preparedStreamDispatcher) startFinal(task preparedChunk) {
+	d.finalErrCh = make(chan error, 1)
+	go func() {
+		err := d.upload(d.ctx, d.src, task, true, d.urls)
+		d.pool.release(task.buf)
+		if err != nil {
+			d.cancel()
+		}
+		d.finalErrCh <- err
+	}()
+}
+
+// join stops the workers, releases chunks left queued after cancellation and
+// resolves the first useful error: final/worker first, then the caller's read
+// error, then cancellation.
+func (d *preparedStreamDispatcher) join(readErr error) error {
+	close(d.jobs)
+	d.wg.Wait()
+	for task := range d.jobs {
+		d.pool.release(task.buf)
+	}
+	var finalErr error
+	if d.finalErrCh != nil {
+		finalErr = <-d.finalErrCh
+	}
+	var workerErr error
+	select {
+	case workerErr = <-d.errCh:
+	default:
+	}
+	if err := preferredConcurrentUploadError(finalErr, workerErr); err != nil {
+		return err
+	}
+	if readErr != nil {
+		return readErr
+	}
+	return d.ctx.Err()
+}
+
+// uploadEmptyStream sends the empty upload and finalizes it. Both stream modes
+// reach it with a known-empty source or after stdin EOF with no chunks.
+func (u *uploader) uploadEmptyStream(ctx context.Context, src *sourceFile, urls *urlCapture) (string, error) {
+	if err := u.uploadEmptyWithRetry(ctx, src, urls); err != nil {
+		return "", err
+	}
+	finalURL := urls.get()
+	if err := u.finalizeIfNeeded(ctx, finalURL); err != nil {
+		return "", err
+	}
+	return finalURL, nil
+}
+
 func (u *uploader) uploadKnownSizeStreamChunked(ctx context.Context, src *sourceFile) (string, error) {
 	if src == nil || src.stream == nil {
 		return "", errors.New("invalid stream source")
 	}
 
-	urls := newURLCapture(src)
 	parallel := u.effectiveUploadParallel()
 	u.logf("upload(stream) start name=%q size=%d chunk=%d parallel=%d", src.uploadName, src.size, u.opts.chunkSize, parallel)
 
 	if src.size == 0 {
-		if err := u.uploadEmptyWithRetry(ctx, src, urls); err != nil {
-			return "", err
-		}
-		finalURL := urls.get()
-		if err := u.finalizeIfNeeded(ctx, finalURL); err != nil {
-			return "", err
-		}
-		return finalURL, nil
+		return u.uploadEmptyStream(ctx, src, newURLCapture(src))
 	}
 
 	totalChunks := (src.size + u.opts.chunkSize - 1) / u.opts.chunkSize
@@ -46,60 +201,14 @@ func (u *uploader) uploadKnownSizeStreamChunked(ctx context.Context, src *source
 		workers = int(nonFinal)
 	}
 
-	streamReader := src.stream
-
-	var adaptive *adaptiveStreamController
-	var pool *streamBufferPool
-	if workers > 0 {
-		adaptive = newAdaptiveStreamController(u, workers, u.opts.chunkSize)
-		pool = adaptive.pool
-		u.streamAdaptive = adaptive
-		defer func() { u.streamAdaptive = nil }()
-	} else {
-		pool = newStreamBufferPool(int(u.opts.chunkSize), 1, 1)
-	}
-
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	jobs := make(chan preparedChunk, workers)
-	errCh := make(chan error, 1)
-
-	var wg sync.WaitGroup
-	worker := func() {
-		defer wg.Done()
-		for task := range jobs {
-			if ctx.Err() != nil {
-				pool.release(task.buf)
-				return
-			}
-			started := adaptive.beginChunk()
-			err := u.uploadPreparedChunkWithRetry(ctx, src, task, false, urls)
-			adaptive.finishChunk(int64(task.size), started, err == nil)
-			pool.release(task.buf)
-			if err != nil {
-				select {
-				case errCh <- err:
-				default:
-				}
-				cancel()
-				return
-			}
-		}
-	}
-
-	if workers > 0 {
-		wg.Add(workers)
-		for i := 0; i < workers; i++ {
-			go worker()
-		}
-	}
+	d := u.newPreparedStreamDispatcher(ctx, src, workers, workers, u.uploadPreparedChunkWithRetry)
+	defer d.close()
 
 	var finalTask *preparedChunk
 	remaining := src.size
 readLoop:
 	for idx := int64(0); idx < totalChunks; idx++ {
-		if ctx.Err() != nil {
+		if d.ctx.Err() != nil {
 			break readLoop
 		}
 
@@ -108,44 +217,36 @@ readLoop:
 			expected = remaining
 		}
 		if expected <= 0 || expected > int64(int(^uint(0)>>1)) {
-			cancel()
+			d.cancel()
 			break readLoop
 		}
 
-		var buf []byte
 		poolWaitStart := time.Now()
-		var acquireErr error
-		buf, acquireErr = pool.acquire(ctx)
+		buf, acquireErr := d.pool.acquire(d.ctx)
 		if acquireErr != nil {
 			break readLoop
 		}
-		if d, dbg := time.Since(poolWaitStart), u.dbg; dbg != nil {
-			debugRecordDuration(&dbg.poolWaitNanos, &dbg.poolWaitCount, &dbg.poolWaitMaxNanos, d)
+		if delta, dbg := time.Since(poolWaitStart), u.dbg; dbg != nil {
+			debugRecordDuration(&dbg.poolWaitNanos, &dbg.poolWaitCount, &dbg.poolWaitMaxNanos, delta)
 		}
 		if len(buf) < int(expected) {
-			pool.release(buf)
-			cancel()
+			d.pool.release(buf)
+			d.cancel()
 			break readLoop
 		}
 
 		readStart := time.Now()
-		_, readErr := io.ReadFull(streamReader, buf[:int(expected)])
-		if d, dbg := time.Since(readStart), u.dbg; dbg != nil {
-			debugRecordDuration(&dbg.readNanos, &dbg.readCount, &dbg.readMaxNanos, d)
+		_, readErr := io.ReadFull(src.stream, buf[:int(expected)])
+		if delta, dbg := time.Since(readStart), u.dbg; dbg != nil {
+			debugRecordDuration(&dbg.readNanos, &dbg.readCount, &dbg.readMaxNanos, delta)
 		}
 		if readErr != nil {
-			pool.release(buf)
-			cancel()
+			d.pool.release(buf)
+			d.cancel()
 			if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
-				select {
-				case errCh <- fmt.Errorf("stdin ended before --stdin-size (%d bytes): %w", src.size, readErr):
-				default:
-				}
+				d.publish(fmt.Errorf("stdin ended before --stdin-size (%d bytes): %w", src.size, readErr))
 			} else {
-				select {
-				case errCh <- fmt.Errorf("read stdin chunk %d failed: %w", idx, readErr):
-				default:
-				}
+				d.publish(fmt.Errorf("read stdin chunk %d failed: %w", idx, readErr))
 			}
 			break readLoop
 		}
@@ -160,67 +261,30 @@ readLoop:
 
 		if idx == totalChunks-1 {
 			finalTask = &task
-		} else {
-			queueWaitStart := time.Now()
-			select {
-			case <-ctx.Done():
-				pool.release(buf)
-				break readLoop
-			case jobs <- task:
-				if d, dbg := time.Since(queueWaitStart), u.dbg; dbg != nil {
-					debugRecordDuration(&dbg.queueWaitNanos, &dbg.queueWaitCount, &dbg.queueWaitMaxNanos, d)
-				}
-			}
+		} else if !d.enqueue(task) {
+			break readLoop
 		}
 
 		remaining -= expected
 	}
 
-	// EOF (or the declared stdin size) tells us which request is final. Start
-	// that provider confirmation immediately while older non-final requests are
-	// still completing; only finalization itself must wait for every worker.
-	var finalErrCh chan error
+	// The declared size tells us which request is final. Start that provider
+	// confirmation immediately while older non-final requests are still
+	// completing; only finalization itself must wait for every worker.
 	if finalTask != nil {
 		u.debugMarkStdinClosed(false)
-		task := *finalTask
-		finalErrCh = make(chan error, 1)
-		go func() {
-			err := u.uploadPreparedChunkWithRetry(ctx, src, task, true, urls)
-			pool.release(task.buf)
-			if err != nil {
-				cancel()
-			}
-			finalErrCh <- err
-		}()
+		d.startFinal(*finalTask)
 	}
 
-	if workers > 0 {
-		close(jobs)
-		wg.Wait()
-	}
-	var finalErr error
-	if finalErrCh != nil {
-		finalErr = <-finalErrCh
-	}
-
-	var workerErr error
-	select {
-	case err := <-errCh:
-		workerErr = err
-	default:
-	}
-	if err := preferredConcurrentUploadError(finalErr, workerErr); err != nil {
+	if err := d.join(nil); err != nil {
 		return "", err
 	}
-	if ctx.Err() != nil {
-		return "", ctx.Err()
-	}
-	if finalErrCh == nil {
+	if d.finalErrCh == nil {
 		return "", errors.New("final chunk is missing")
 	}
 
-	finalURL := urls.get()
-	if err := u.finalizeIfNeeded(ctx, finalURL); err != nil {
+	finalURL := d.urls.get()
+	if err := u.finalizeIfNeeded(d.ctx, finalURL); err != nil {
 		return "", err
 	}
 	u.logf("upload(stream) complete url=%s", finalURL)
@@ -434,68 +498,21 @@ func (u *uploader) uploadUnknownSizeStreamChunked(ctx context.Context, src *sour
 	if workers < 1 {
 		workers = 1
 	}
-	adaptive := newAdaptiveStreamController(u, workers, u.opts.chunkSize)
-	pool := adaptive.pool
-	u.streamAdaptive = adaptive
-	defer func() { u.streamAdaptive = nil }()
 
-	putBuf := func(buf []byte) {
-		if buf == nil {
-			return
-		}
-		pool.release(buf)
-	}
-
-	urls := newURLCapture(src)
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	d := u.newPreparedStreamDispatcher(ctx, src, workers, workers*2, u.uploadPreparedChunkUnknownWithRetry)
+	defer d.close()
 
 	// Scatter-read goroutine: drains stdin directly into pooled planned-size
 	// chunks. One completed chunk is held back so the final chunk can be tagged.
 	chunkCh := make(chan stdinScatterResult, workers*2)
-	go u.scatterReadStdin(ctx, src.stream, chunkCap, pool, chunkCh)
+	go u.scatterReadStdin(d.ctx, src.stream, chunkCap, d.pool, chunkCh)
 
-	// Worker goroutines for non-final chunks.
-	jobs := make(chan preparedChunk, workers*2)
-	errCh := make(chan error, 1)
-	var wg sync.WaitGroup
-	workerFn := func() {
-		defer wg.Done()
-		for task := range jobs {
-			if ctx.Err() != nil {
-				putBuf(task.buf)
-				return
-			}
-			started := adaptive.beginChunk()
-			err := u.uploadPreparedChunkUnknownWithRetry(ctx, src, task, false, urls)
-			adaptive.finishChunk(int64(task.size), started, err == nil)
-			putBuf(task.buf)
-			if err != nil {
-				select {
-				case errCh <- err:
-				default:
-				}
-				cancel()
-				return
-			}
-		}
-	}
-	wg.Add(workers)
-	for i := 0; i < workers; i++ {
-		go workerFn()
-	}
-
-	// Dispatch loop: consume scatter-read results and forward non-final chunks
-	// to workers. As soon as EOF identifies the final chunk, start it alongside
-	// the outstanding requests instead of adding one serial provider RTT.
-	var finalErrCh chan error
 	var readErr error
-
 drainLoop:
 	for res := range chunkCh {
 		if res.err != nil {
 			readErr = res.err
-			cancel()
+			d.cancel()
 			break drainLoop
 		}
 		if res.eof && res.final && res.chunk.buf == nil {
@@ -503,78 +520,33 @@ drainLoop:
 			break drainLoop
 		}
 		if res.final {
-			task := res.chunk
-			finalErrCh = make(chan error, 1)
-			go func() {
-				err := u.uploadPreparedChunkUnknownWithRetry(ctx, src, task, true, urls)
-				putBuf(task.buf)
-				if err != nil {
-					cancel()
-				}
-				finalErrCh <- err
-			}()
+			d.startFinal(res.chunk)
 			break drainLoop
 		}
-		queueWaitStart := time.Now()
-		select {
-		case <-ctx.Done():
-			putBuf(res.chunk.buf)
-			readErr = ctx.Err()
+		if !d.enqueue(res.chunk) {
+			readErr = d.ctx.Err()
 			break drainLoop
-		case jobs <- res.chunk:
-			if d, dbg := time.Since(queueWaitStart), u.dbg; dbg != nil {
-				debugRecordDuration(&dbg.queueWaitNanos, &dbg.queueWaitCount, &dbg.queueWaitMaxNanos, d)
-			}
 		}
 	}
 
 	// Release any buffered chunks still waiting after cancellation.
 	for res := range chunkCh {
 		if res.chunk.buf != nil {
-			putBuf(res.chunk.buf)
+			d.pool.release(res.chunk.buf)
 		}
 	}
 
-	close(jobs)
-	wg.Wait()
-	for task := range jobs {
-		putBuf(task.buf)
-	}
-	var finalErr error
-	if finalErrCh != nil {
-		finalErr = <-finalErrCh
-	}
-
-	var workerErr error
-	select {
-	case err := <-errCh:
-		workerErr = err
-	default:
-	}
-	if err := preferredConcurrentUploadError(finalErr, workerErr); err != nil {
+	if err := d.join(readErr); err != nil {
 		return "", err
-	}
-	if readErr != nil {
-		return "", readErr
-	}
-	if ctx.Err() != nil {
-		return "", ctx.Err()
 	}
 
 	// Handle empty stdin.
-	if finalErrCh == nil {
-		if emptyErr := u.uploadEmptyWithRetry(ctx, src, urls); emptyErr != nil {
-			return "", emptyErr
-		}
-		finalURL := urls.get()
-		if waitErr := u.finalizeIfNeeded(ctx, finalURL); waitErr != nil {
-			return "", waitErr
-		}
-		return finalURL, nil
+	if d.finalErrCh == nil {
+		return u.uploadEmptyStream(d.ctx, src, d.urls)
 	}
 
-	finalURL := urls.get()
-	if err := u.finalizeIfNeeded(ctx, finalURL); err != nil {
+	finalURL := d.urls.get()
+	if err := u.finalizeIfNeeded(d.ctx, finalURL); err != nil {
 		return "", err
 	}
 	u.logf("upload(stream-unknown) complete url=%s", finalURL)

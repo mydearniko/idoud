@@ -258,74 +258,24 @@ func (ui *transferUI) start() {
 
 func (ui *transferUI) loop() {
 	defer close(ui.doneCh)
+	interval := 200 * time.Millisecond
+	var draw func(time.Time, transferProgressSnapshot, bool)
 	if ui.plain {
-		ui.loopPlain()
-		return
+		interval = 250 * time.Millisecond
+		draw = ui.plainDrawer()
+	} else {
+		draw = func(now time.Time, snapshot transferProgressSnapshot, _ bool) {
+			ui.renderTabProgress(snapshot)
+			ui.renderDynamic(now, ui.formatProgress(snapshot))
+		}
 	}
-	ui.loopInteractive()
-}
-
-func (ui *transferUI) loopInteractive() {
-	ticker := time.NewTicker(200 * time.Millisecond)
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	rate := progressRateEstimator{}
 	readRate := progressRateEstimator{}
 	sendRate := progressRateEstimator{}
 	generation := ui.rateGeneration.Load()
 	tick := 0
-
-	render := func(now time.Time) (float64, float64, bool) {
-		if currentGeneration := ui.rateGeneration.Load(); currentGeneration != generation {
-			generation = currentGeneration
-			rate.reset(now, ui.transferred.Load())
-			sendRate.reset(now, ui.bodySentBytes.Load())
-		}
-		confirmedRate, stalled := rate.observe(now, ui.transferred.Load())
-		inputRate, _ := readRate.observe(now, ui.readBytes.Load())
-		bodyRate, _ := sendRate.observe(now, ui.bodySentBytes.Load())
-		snapshot := ui.snapshot(now, confirmedRate, inputRate, bodyRate, stalled, tick)
-		ui.renderTabProgress(snapshot)
-		ui.renderDynamic(now, ui.formatProgress(snapshot))
-		return confirmedRate, inputRate, stalled
-	}
-
-	now := time.Now()
-	rate.reset(now, ui.transferred.Load())
-	readRate.reset(now, ui.readBytes.Load())
-	sendRate.reset(now, ui.bodySentBytes.Load())
-	render(now)
-	for {
-		select {
-		case success := <-ui.stopCh:
-			now = time.Now()
-			finalRate, _, _ := render(now)
-			ui.finishLine(success, finalRate, now)
-			return
-		case now = <-ticker.C:
-			tick++
-			render(now)
-		}
-	}
-}
-
-func (ui *transferUI) loopPlain() {
-	ticker := time.NewTicker(250 * time.Millisecond)
-	defer ticker.Stop()
-	rate := progressRateEstimator{}
-	readRate := progressRateEstimator{}
-	sendRate := progressRateEstimator{}
-	generation := ui.rateGeneration.Load()
-	tick := 0
-	lastPhase := transferPhase(^uint32(0))
-	lastTransferred := int64(-1)
-	lastCompleted := int64(-1)
-	lastRetries := int64(-1)
-	lastBodyRead := int64(-1)
-	lastBodySent := int64(-1)
-	lastBodyWritten := int64(-1)
-	lastInputClosed := false
-	lastEmit := time.Time{}
-
 	render := func(now time.Time, force bool) float64 {
 		if currentGeneration := ui.rateGeneration.Load(); currentGeneration != generation {
 			generation = currentGeneration
@@ -335,28 +285,7 @@ func (ui *transferUI) loopPlain() {
 		confirmedRate, stalled := rate.observe(now, ui.transferred.Load())
 		inputRate, _ := readRate.observe(now, ui.readBytes.Load())
 		bodyRate, _ := sendRate.observe(now, ui.bodySentBytes.Load())
-		snapshot := ui.snapshot(now, confirmedRate, inputRate, bodyRate, stalled, tick)
-		bodyReadAdvanced := lastBodyRead < 0 || snapshot.bodyReadBytes-lastBodyRead >= 8*1024*1024
-		changed := snapshot.phase != lastPhase ||
-			snapshot.transferred != lastTransferred ||
-			snapshot.completedChunks != lastCompleted ||
-			snapshot.retries != lastRetries ||
-			snapshot.bodySentBytes != lastBodySent ||
-			snapshot.bodyWritten != lastBodyWritten ||
-			snapshot.inputClosed != lastInputClosed || bodyReadAdvanced
-		heartbeat := lastEmit.IsZero() || now.Sub(lastEmit) >= 2*time.Second
-		if force || changed || heartbeat {
-			ui.writePlainSnapshot(now, snapshot)
-			lastPhase = snapshot.phase
-			lastTransferred = snapshot.transferred
-			lastCompleted = snapshot.completedChunks
-			lastRetries = snapshot.retries
-			lastBodyRead = snapshot.bodyReadBytes
-			lastBodySent = snapshot.bodySentBytes
-			lastBodyWritten = snapshot.bodyWritten
-			lastInputClosed = snapshot.inputClosed
-			lastEmit = now
-		}
+		draw(now, ui.snapshot(now, confirmedRate, inputRate, bodyRate, stalled, tick), force)
 		return confirmedRate
 	}
 
@@ -376,6 +305,45 @@ func (ui *transferUI) loopPlain() {
 			tick++
 			render(now, false)
 		}
+	}
+}
+
+// plainDrawer returns the delta-gated plain renderer. It emits a snapshot only
+// when an observable field changed, on the two-second heartbeat, and on the
+// forced first and final ticks.
+func (ui *transferUI) plainDrawer() func(time.Time, transferProgressSnapshot, bool) {
+	lastPhase := transferPhase(^uint32(0))
+	lastTransferred := int64(-1)
+	lastCompleted := int64(-1)
+	lastRetries := int64(-1)
+	lastBodyRead := int64(-1)
+	lastBodySent := int64(-1)
+	lastBodyWritten := int64(-1)
+	lastInputClosed := false
+	lastEmit := time.Time{}
+	return func(now time.Time, snapshot transferProgressSnapshot, force bool) {
+		bodyReadAdvanced := lastBodyRead < 0 || snapshot.bodyReadBytes-lastBodyRead >= 8*1024*1024
+		changed := snapshot.phase != lastPhase ||
+			snapshot.transferred != lastTransferred ||
+			snapshot.completedChunks != lastCompleted ||
+			snapshot.retries != lastRetries ||
+			snapshot.bodySentBytes != lastBodySent ||
+			snapshot.bodyWritten != lastBodyWritten ||
+			snapshot.inputClosed != lastInputClosed || bodyReadAdvanced
+		heartbeat := lastEmit.IsZero() || now.Sub(lastEmit) >= 2*time.Second
+		if !force && !changed && !heartbeat {
+			return
+		}
+		ui.writePlainSnapshot(now, snapshot)
+		lastPhase = snapshot.phase
+		lastTransferred = snapshot.transferred
+		lastCompleted = snapshot.completedChunks
+		lastRetries = snapshot.retries
+		lastBodyRead = snapshot.bodyReadBytes
+		lastBodySent = snapshot.bodySentBytes
+		lastBodyWritten = snapshot.bodyWritten
+		lastInputClosed = snapshot.inputClosed
+		lastEmit = now
 	}
 }
 

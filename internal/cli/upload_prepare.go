@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,6 +18,35 @@ import (
 )
 
 const uploadPrepareTargetAlreadyExists = "upload target already exists"
+
+// canonicalAliasOrigin validates an advertised alias as an absolute HTTPS
+// origin with no credentials, path, query or fragment, and returns a stable
+// key that normalizes the default HTTPS port and host case.
+func canonicalAliasOrigin(raw string) (string, error) {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || parsed == nil || !strings.EqualFold(parsed.Scheme, "https") || parsed.Host == "" ||
+		parsed.User != nil || (parsed.EscapedPath() != "" && parsed.EscapedPath() != "/") || parsed.ForceQuery || parsed.RawQuery != "" || strings.Contains(raw, "#") {
+		return "", fmt.Errorf("invalid HTTPS upload alias: %q", raw)
+	}
+	host := strings.ToLower(parsed.Hostname())
+	if host == "" {
+		return "", fmt.Errorf("invalid HTTPS upload alias: %q", raw)
+	}
+	port := parsed.Port()
+	if port != "" {
+		value, err := strconv.Atoi(port)
+		if err != nil || value < 1 || value > 65535 {
+			return "", fmt.Errorf("invalid HTTPS upload alias port: %q", raw)
+		}
+		if value != 443 {
+			return (&url.URL{Scheme: "https", Host: net.JoinHostPort(host, strconv.Itoa(value))}).String(), nil
+		}
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	return (&url.URL{Scheme: "https", Host: host}).String(), nil
+}
 
 func (u *uploader) prepareUpload(ctx context.Context, src *sourceFile) error {
 	if u == nil || src == nil || u.opts.speedtest {
@@ -212,39 +243,99 @@ func (u *uploader) applyUploadPreparePlan(src *sourceFile, plan protocol.UploadP
 		return errors.New("upload prepare returned an invalid upload path")
 	}
 
-	buildTargets := func(nodes []protocol.UploadPrepareNode, fallback bool) ([]string, []uploadRouteTarget, error) {
+	// Advertised HTTPS aliases are alternate origins of the same physical node.
+	// Every target keeps the node's identity, schedule index and configured
+	// limit; only the origin (and therefore the HTTP connection) differs.
+	buildTargets := func(nodes []protocol.UploadPrepareNode, fallback bool) ([]string, []uploadRouteTarget, [][]uploadRouteTarget, error) {
 		targets := make([]string, 0, len(nodes))
 		routes := make([]uploadRouteTarget, 0, len(nodes))
-		for _, node := range nodes {
-			base := strings.TrimSpace(node.PublicURL)
-			if base == "" {
-				continue
+		aliases := make([][]uploadRouteTarget, len(nodes))
+		for nodeIndex, node := range nodes {
+			nodeID := strings.TrimSpace(node.ID)
+			// Validate and dedupe advertised aliases by canonical HTTPS origin.
+			// An explicit PublicURL is retained when it is not itself listed.
+			var bases []string
+			seenOrigins := make(map[string]struct{}, len(node.UploadURLs)+1)
+			for _, raw := range node.UploadURLs {
+				origin, err := canonicalAliasOrigin(raw)
+				if err != nil {
+					return nil, nil, nil, err
+				}
+				if _, exists := seenOrigins[origin]; exists {
+					continue
+				}
+				seenOrigins[origin] = struct{}{}
+				bases = append(bases, origin)
 			}
-			target, err := joinUploadBaseAndPath(base, uploadPath)
-			if err != nil {
-				return nil, nil, err
+			if len(bases) > 0 {
+				if origin, err := canonicalAliasOrigin(node.PublicURL); err == nil {
+					// Keep the server's public origin first even if uploadUrls
+					// advertises an alternate before it or omits it altogether.
+					if _, listed := seenOrigins[origin]; !listed {
+						bases = append(bases, origin)
+					}
+					for i, base := range bases {
+						if base == origin {
+							copy(bases[1:i+1], bases[:i])
+							bases[0] = origin
+							break
+						}
+					}
+				}
+			} else {
+				bases = append(bases, node.PublicURL)
 			}
-			parsed, err := url.Parse(target)
-			if err != nil || parsed == nil || parsed.Scheme == "" || parsed.Host == "" {
-				return nil, nil, fmt.Errorf("invalid upload node URL: %s", target)
+			if len(node.UploadURLs) > 0 && nodeID == "" {
+				// A stable group key is required for the shared node cap and
+				// Retry-After scope; never derive it from a single origin.
+				nodeID = "upload-group\x00" + strconv.Itoa(nodeIndex)
 			}
-			targets = append(targets, target)
-			routes = append(routes, uploadRouteTarget{
-				rawURL:           target,
-				parsedURL:        parsed,
-				nodeID:           strings.TrimSpace(node.ID),
-				maxParallel:      node.MaxParallel,
-				failoverPriority: node.FailoverPriority,
-				fallback:         fallback,
-			})
+			group := make([]uploadRouteTarget, 0, len(bases))
+			usable := false
+			for _, base := range bases {
+				base = strings.TrimSpace(base)
+				if base == "" {
+					continue
+				}
+				target, err := joinUploadBaseAndPath(base, uploadPath)
+				if err != nil {
+					return nil, nil, nil, err
+				}
+				parsed, err := url.Parse(target)
+				if err != nil || parsed == nil || parsed.Scheme == "" || parsed.Host == "" {
+					return nil, nil, nil, fmt.Errorf("invalid upload node URL: %s", target)
+				}
+				route := uploadRouteTarget{
+					rawURL:           target,
+					parsedURL:        parsed,
+					nodeID:           nodeID,
+					nodeIndex:        nodeIndex,
+					maxParallel:      node.MaxParallel,
+					failoverPriority: node.FailoverPriority,
+					fallback:         fallback,
+					alias:            len(node.UploadURLs) > 0,
+				}
+				routes = append(routes, route)
+				group = append(group, route)
+				usable = true
+				if len(group) == 1 {
+					// src.uploadURLs and targetSchedule are indexed by physical
+					// node; keep exactly one representative per node there.
+					targets = append(targets, target)
+				}
+			}
+			if !usable {
+				return nil, nil, nil, fmt.Errorf("upload node %d has no usable upload URL", nodeIndex)
+			}
+			aliases[nodeIndex] = group
 		}
-		return targets, routes, nil
+		return targets, routes, aliases, nil
 	}
-	targets, primaryRoutes, err := buildTargets(plan.Nodes, false)
+	targets, primaryRoutes, primaryAliases, err := buildTargets(plan.Nodes, false)
 	if err != nil {
 		return err
 	}
-	_, fallbackRoutes, err := buildTargets(plan.FallbackNodes, true)
+	_, fallbackRoutes, fallbackAliases, err := buildTargets(plan.FallbackNodes, true)
 	if err != nil {
 		return err
 	}
@@ -281,6 +372,13 @@ func (u *uploader) applyUploadPreparePlan(src *sourceFile, plan protocol.UploadP
 		u.routeLimits = newRouteLimiterSet()
 	}
 	u.routeLimits.configure(allUploadRouteTargets(src))
+	if hasUploadAliases(primaryAliases) || hasUploadAliases(fallbackAliases) {
+		src.uploadAliasTargets = primaryAliases
+		u.aliasPlan = true
+	} else {
+		src.uploadAliasTargets = nil
+		u.aliasPlan = false
+	}
 	if allTargetsBounded && planMaxParallel > 0 {
 		u.planMaxParallel = planMaxParallel
 	} else {
@@ -352,10 +450,12 @@ func (u *uploader) applyPreparedUploadURL(src *sourceFile, raw string) error {
 	}
 	if u != nil {
 		u.subdomains = nil
+		u.aliasPlan = false
 	}
 	if src != nil {
 		src.preparedPublicURL = strings.TrimSpace(raw)
 		src.uploadRouteTargets = legacyUploadRouteTargets(src)
+		src.uploadAliasTargets = nil
 	}
 	return nil
 }
@@ -366,6 +466,7 @@ func (u *uploader) applyPreparedUploadTargets(src *sourceFile, targets []string,
 	}
 	if u != nil {
 		u.subdomains = nil
+		u.aliasPlan = false
 		if u.routes == nil {
 			u.routes = newRouteCircuitSet()
 		}
@@ -422,4 +523,13 @@ func normalizeUploadTargetSchedule(schedule []int, targetCount int) []int {
 		return nil
 	}
 	return out
+}
+
+func hasUploadAliases(groups [][]uploadRouteTarget) bool {
+	for _, group := range groups {
+		if len(group) > 1 {
+			return true
+		}
+	}
+	return false
 }

@@ -54,6 +54,9 @@ func runTransfer(args []string) int {
 	}
 
 	opts, filePath, err := parseFlagsWithAutomaticStdin(args, automaticStdin)
+	if opts.downloadStdout {
+		out.mode = outputModeNone
+	}
 	if err != nil {
 		if errors.Is(err, errHelpAll) {
 			out.printHelp(usageAllText())
@@ -72,13 +75,19 @@ func runTransfer(args []string) int {
 
 	bind, err := resolveBindAddr(opts.bindInterface)
 	if err != nil {
-		out.printInputError(fmt.Errorf("--interface: %w", err))
+		bindErr := fmt.Errorf("--interface: %w", err)
+		out.printInputError(bindErr)
+		op := "upload"
+		if opts.download {
+			op = "download"
+		}
+		strictWriteWall(op, 1, bindErr)
 		return 1
 	}
 
 	if opts.download {
 		client := &http.Client{
-			Transport: buildTransport(opts.insecureTLS, opts.noIPv6, opts.parallel, "", bind),
+			Transport: strictWrapTransport(buildTransport(opts.insecureTLS, opts.noIPv6, downloadTransportParallel(opts), "", bind)),
 			Timeout:   downloadTimeout(opts),
 		}
 		d := &downloader{opts: opts, client: client}
@@ -86,11 +95,14 @@ func runTransfer(args []string) int {
 		if err != nil {
 			if errors.Is(ctx.Err(), context.Canceled) {
 				out.printTransferCanceled("download")
+				strictWriteWall("download", interruptExitCode, ctx.Err())
 				return interruptExitCode
 			}
 			out.printDownloadError(err)
+			strictWriteWall("download", 1, err)
 			return 1
 		}
+		strictWriteWallInfo("download", 0, nil, strictRunInfo{OutPath: outputPath})
 		out.printDownloadSuccess(outputPath)
 		return 0
 	}
@@ -98,6 +110,7 @@ func runTransfer(args []string) int {
 	src, cleanup, err := openSource(filePath, opts)
 	if err != nil {
 		out.printInputError(err)
+		strictWriteWall("upload", 1, err)
 		return 1
 	}
 	var cleanupOnce sync.Once
@@ -109,11 +122,12 @@ func runTransfer(args []string) int {
 	resumeID, err := configureUploadResume(&opts, src)
 	if err != nil {
 		out.printInputError(err)
+		strictWriteWall("upload", 1, err)
 		return 1
 	}
 
 	client := &http.Client{
-		Transport: buildTransport(opts.insecureTLS, opts.noIPv6, opts.parallel, "", bind),
+		Transport: strictWrapTransport(buildTransport(opts.insecureTLS, opts.noIPv6, opts.parallel, "", bind)),
 	}
 	chunkClients := buildChunkClients(opts, bind)
 
@@ -149,11 +163,21 @@ func runTransfer(args []string) int {
 	if err != nil {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			out.printTransferCanceled("upload")
+			strictWriteWall("upload", interruptExitCode, ctx.Err())
 			return interruptExitCode
 		}
 		out.printUploadError(err)
+		strictWriteWall("upload", 1, err)
 		return 1
 	}
+	strictInfo := strictRunInfo{}
+	if !opts.stdin && !opts.archive {
+		strictInfo.SrcPath = filePath
+		if src.knownSize {
+			strictInfo.SrcSize = src.size
+		}
+	}
+	strictWriteWallInfo("upload", 0, nil, strictInfo)
 	if resumeID != "" {
 		_ = completeUploadResume(resumeID)
 	}
@@ -209,7 +233,7 @@ func buildChunkClients(opts options, bind bindConfig) []*http.Client {
 				forcedIP = opts.forcedIPs[i%len(opts.forcedIPs)]
 			}
 			clients = append(clients, &http.Client{
-				Transport: buildHTTP2Transport(opts.insecureTLS, opts.noIPv6, opts.parallel, forcedIP, bind),
+				Transport: strictWrapTransport(buildHTTP2Transport(opts.insecureTLS, opts.noIPv6, opts.parallel, forcedIP, bind)),
 			})
 		}
 		return clients
@@ -220,7 +244,7 @@ func buildChunkClients(opts options, bind bindConfig) []*http.Client {
 	clients := make([]*http.Client, 0, len(opts.forcedIPs))
 	for _, ip := range opts.forcedIPs {
 		clients = append(clients, &http.Client{
-			Transport: buildTransport(opts.insecureTLS, opts.noIPv6, opts.parallel, ip, bind),
+			Transport: strictWrapTransport(buildTransport(opts.insecureTLS, opts.noIPv6, opts.parallel, ip, bind)),
 		})
 	}
 	return clients

@@ -175,7 +175,7 @@ func TestRunJSONSuccess(t *testing.T) {
 
 	exitCode, stdout, stderr := captureRunOutput(t, []string{"--json", "--server", server.URL, filePath})
 	failIf(t, exitCode != 0, "Run exitCode=%d, want 0", exitCode)
-	failIf(t, stderr != "", "stderr=%q, want empty", stderr)
+	failIf(t, !receiptsOnly(stderr), "stderr=%q, want only transfer receipts", stderr)
 
 	payload := decodeJSONEnvelope(t, stdout)
 	failIf(t, !payload.OK || payload.Type != "result" || payload.Result == nil, "payload=%+v, want success result", payload)
@@ -216,7 +216,7 @@ func TestRunAutomaticallyUploadsPipedStdin(t *testing.T) {
 	exitCode, stdout, stderr := captureRunOutput(t, []string{"--json", "--server", server.URL})
 	requireNoError(t, <-writeDone, "")
 
-	failIf(t, exitCode != 0 || stderr != "", "Run exitCode=%d stderr=%q, want successful automatic stdin upload", exitCode, stderr)
+	failIf(t, exitCode != 0 || !receiptsOnly(stderr), "Run exitCode=%d stderr=%q, want successful automatic stdin upload", exitCode, stderr)
 	result := decodeJSONEnvelope(t, stdout)
 	if result.Result == nil || result.Result.Source != "stdin" || result.Result.Name != "stdin.png" || result.Result.KnownSize {
 		t.Fatalf("result=%+v, want unknown-size stdin.png upload", result.Result)
@@ -234,7 +234,7 @@ func TestRunURLSuccessPrintsOnlyURL(t *testing.T) {
 	if stdout != server.URL+"/AbC123\n" {
 		t.Fatalf("stdout=%q, want %q", stdout, server.URL+"/AbC123\n")
 	}
-	failIf(t, stderr != "", "stderr=%q, want empty", stderr)
+	failIf(t, !receiptsOnly(stderr), "stderr=%q, want only transfer receipts", stderr)
 }
 
 func TestRunPlainProgressPreservesURLStdout(t *testing.T) {
@@ -273,6 +273,9 @@ func TestRunLineProgressPreservesURLStdout(t *testing.T) {
 	}
 	failIf(t, strings.Contains(stderr, "\r") || strings.Contains(stderr, "event=progress") || strings.Contains(stderr, "\x1b["), "line stderr contains dynamic, diagnostic, or ANSI output: %q", stderr)
 	for _, line := range strings.Split(strings.TrimSpace(stderr), "\n") {
+		if strings.HasPrefix(line, "receipt op=") {
+			continue
+		}
 		firstField := strings.Fields(line)[0]
 		if _, err := time.Parse(time.RFC3339Nano, firstField); err != nil {
 			t.Fatalf("line progress line has no RFC3339 timestamp: %q", line)
@@ -303,7 +306,7 @@ func TestRunOutputNoneSuccess(t *testing.T) {
 	exitCode, stdout, stderr := captureRunOutput(t, []string{"--output", "none", "--server", server.URL, filePath})
 	failIf(t, exitCode != 0, "Run exitCode=%d, want 0", exitCode)
 	failIf(t, stdout != "", "stdout=%q, want empty", stdout)
-	failIf(t, stderr != "", "stderr=%q, want empty", stderr)
+	failIf(t, !receiptsOnly(stderr), "stderr=%q, want only transfer receipts", stderr)
 }
 
 func TestRunJSONInputError(t *testing.T) {
@@ -360,7 +363,7 @@ func TestRunJSONUploadFailure(t *testing.T) {
 
 	exitCode, stdout, stderr := captureRunOutput(t, []string{"--json", "--resume-timeout", "1ms", "--server", server.URL, filePath})
 	failIf(t, exitCode != 1, "Run exitCode=%d, want 1", exitCode)
-	failIf(t, stderr != "", "stderr=%q, want empty", stderr)
+	failIf(t, !receiptsOnly(stderr), "stderr=%q, want only transfer receipts", stderr)
 
 	payload := decodeJSONEnvelope(t, stdout)
 	failIf(t, payload.OK || payload.Type != "error" || payload.Error == nil, "payload=%+v, want upload error payload", payload)

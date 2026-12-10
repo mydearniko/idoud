@@ -27,10 +27,11 @@ type UploadPrepareResponse struct {
 }
 
 type UploadPrepareNode struct {
-	ID               string `json:"id"`
-	PublicURL        string `json:"publicUrl"`
-	Weight           int64  `json:"weight"`
-	MaxParallel      int    `json:"maxParallel,omitempty"`
-	AssignmentMode   string `json:"assignmentMode,omitempty"`
-	FailoverPriority int    `json:"failoverPriority,omitempty"`
+	ID               string   `json:"id"`
+	PublicURL        string   `json:"publicUrl"`
+	UploadURLs       []string `json:"uploadUrls,omitempty"`
+	Weight           int64    `json:"weight"`
+	MaxParallel      int      `json:"maxParallel,omitempty"`
+	AssignmentMode   string   `json:"assignmentMode,omitempty"`
+	FailoverPriority int      `json:"failoverPriority,omitempty"`
 }

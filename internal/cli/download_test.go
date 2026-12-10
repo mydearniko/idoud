@@ -1,9 +1,14 @@
 package cli
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,11 +16,17 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/mydearniko/idoud/internal/protocol"
 )
+
+func downloadTestRangeDigest(payload []byte) string {
+	sum := sha256.Sum256(payload)
+	return hex.EncodeToString(sum[:])
+}
 
 func TestDownloadPlanToFileResumesOnlyMissingRanges(t *testing.T) {
 	payload := []byte("abcdefgh")
@@ -84,7 +95,7 @@ func TestRunDownloadUsesPlanRanges(t *testing.T) {
 	payload := []byte("hello planned download")
 	const fileID = "AbC123"
 	const fileName = "file.bin"
-	var rangeRequests int
+	var rangeRequests atomic.Int64
 
 	var server *httptest.Server
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -123,7 +134,7 @@ func TestRunDownloadUsesPlanRanges(t *testing.T) {
 				http.Error(w, "range required", http.StatusRequestedRangeNotSatisfiable)
 				return
 			}
-			rangeRequests++
+			rangeRequests.Add(1)
 			body := payload[start : end+1]
 			w.Header().Set("Accept-Ranges", "bytes")
 			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
@@ -146,12 +157,12 @@ func TestRunDownloadUsesPlanRanges(t *testing.T) {
 	})
 	failIf(t, exitCode != 0, "Run exitCode=%d stdout=%q stderr=%q", exitCode, stdout, stderr)
 	failIf(t, stdout != outputPath+"\n", "stdout=%q, want output path", stdout)
-	failIf(t, stderr != "", "stderr=%q, want empty", stderr)
+	failIf(t, !receiptsOnly(stderr), "stderr=%q, want only transfer receipts", stderr)
 	got, err := os.ReadFile(outputPath)
 	requireNoError(t, err, "ReadFile: %v")
 
 	failIf(t, string(got) != string(payload), "downloaded body=%q", got)
-	failIf(t, rangeRequests != 2, "rangeRequests=%d, want 2", rangeRequests)
+	failIf(t, rangeRequests.Load() != 2, "rangeRequests=%d, want 2", rangeRequests.Load())
 
 	plainOutputPath := filepath.Join(t.TempDir(), "plain-out.bin")
 	exitCode, stdout, stderr = captureRunOutput(t, []string{
@@ -173,7 +184,7 @@ func TestRunDownloadUsesPlanRanges(t *testing.T) {
 		failIf(t, !strings.Contains(stderr, want), "plain download stderr=%q, want %q", stderr, want)
 	}
 	failIf(t, strings.Contains(stderr, "\r") || strings.Contains(stderr, "\x1b["), "plain download stderr contains terminal controls: %q", stderr)
-	failIf(t, rangeRequests != 4, "rangeRequests=%d after plain download, want 4", rangeRequests)
+	failIf(t, rangeRequests.Load() != 4, "rangeRequests=%d after plain download, want 4", rangeRequests.Load())
 }
 
 func TestRunDownloadFallsBackThroughMirrorsInPlanOrder(t *testing.T) {
@@ -507,7 +518,7 @@ func TestDownloadProgressRollsBackPartialRange(t *testing.T) {
 		client: server.Client(),
 		ui:     ui,
 	}
-	err = d.downloadRangeOnce(context.Background(), output, protocol.DownloadMirror{URL: server.URL}, protocol.DownloadRange{Offset: 0, End: 7, Size: 8})
+	_, err = d.downloadRangeOnce(context.Background(), output, protocol.DownloadMirror{URL: server.URL}, protocol.DownloadRange{Offset: 0, End: 7, Size: 8}, 8, 0)
 	fatalIf(t, err == nil, "partial range unexpectedly succeeded")
 	if got := ui.transferred.Load(); got != 0 {
 		t.Fatalf("partial failed range left progress at %d bytes, want 0", got)
@@ -532,4 +543,527 @@ func parseTestRange(value string) (int, int, bool) {
 		return 0, 0, false
 	}
 	return start, end, true
+}
+
+// TestRunDownloadPhaseSummaryIsBoundedAndVerboseOnly proves the phase totals
+// are one bounded line per download and are gated on --verbose. It uses one
+// healthy mirror so the only variable is wall-clock; assertions are on line
+// count and field presence, not specific durations.
+func TestRunDownloadPhaseSummaryIsBoundedAndVerboseOnly(t *testing.T) {
+	payload := []byte("phase summary payload")
+	const fileID = "Phase01"
+	const fileName = "phase.bin"
+	var rangeRequests atomic.Int64
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/files/"+fileID+"/download-plan":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"fileId": fileID, "fileName": fileName, "size": len(payload),
+				"mirrors": []map[string]any{{
+					"url":         server.URL + "/" + fileID + "/" + fileName + "?download=1",
+					"maxParallel": 2, "supportsRange": true,
+				}},
+				"ranges": []map[string]any{
+					{"index": 0, "offset": 0, "end": 9, "size": 10, "primaryMirror": 0},
+					{"index": 1, "offset": 10, "end": len(payload) - 1, "size": len(payload) - 10, "primaryMirror": 0},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/"+fileID+"/"+fileName:
+			start, end, ok := parseTestRange(r.Header.Get("Range"))
+			if !ok || start < 0 || end < start || end >= len(payload) {
+				http.Error(w, "range required", http.StatusRequestedRangeNotSatisfiable)
+				return
+			}
+			rangeRequests.Add(1)
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
+			w.Header().Set("Content-Length", strconv.Itoa(end-start+1))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[start : end+1])
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	quietOutput := filepath.Join(t.TempDir(), "quiet.bin")
+	exitCode, stdout, stderr := captureRunOutput(t, []string{
+		"--download", "--server", server.URL, "--parallel", "2",
+		"--download-output", quietOutput, server.URL + "/" + fileID + "/" + fileName,
+	})
+	failIf(t, exitCode != 0, "quiet Run exitCode=%d stdout=%q stderr=%q", exitCode, stdout, stderr)
+	failIf(t, strings.Contains(stderr, "download phase=summary"), "non-verbose download logged phase summary: %q", stderr)
+
+	verboseOutput := filepath.Join(t.TempDir(), "verbose.bin")
+	exitCode, stdout, stderr = captureRunOutput(t, []string{
+		"--download", "--verbose", "--server", server.URL, "--parallel", "2",
+		"--download-output", verboseOutput, server.URL + "/" + fileID + "/" + fileName,
+	})
+	failIf(t, exitCode != 0, "verbose Run exitCode=%d stdout=%q stderr=%q", exitCode, stdout, stderr)
+	summaries := make([]string, 0, 1)
+	for _, line := range strings.Split(strings.TrimSpace(stderr), "\n") {
+		if strings.Contains(line, "download phase=summary") {
+			summaries = append(summaries, line)
+		}
+	}
+	failIf(t, len(summaries) != 1, "verbose phase summaries=%d, want 1: %q", len(summaries), stderr)
+	for _, field := range []string{"plan=", "probe=", "transfer=", "queue=", "checkpoint=", "sync=", "publish="} {
+		failIf(t, !strings.Contains(summaries[0], field), "phase summary %q missing %q", summaries[0], field)
+	}
+	got, err := os.ReadFile(verboseOutput)
+	requireNoError(t, err, "read verbose output: %v")
+	failIf(t, string(got) != string(payload), "verbose output=%q", got)
+	failIf(t, rangeRequests.Load() != 4, "rangeRequests=%d, want 4", rangeRequests.Load())
+}
+
+// TestRunDownloadFullyResumedSkipsProbeAndCheckpoint is deterministic: two
+// origins with health counters, a pre-seeded valid part/checkpoint covering
+// every range, and mirrors that would fail any range request. A fully resumed
+// download must publish the validated bytes, issue zero health probes and
+// zero range requests, and remove the checkpoint only by atomic publication.
+func TestRunDownloadFullyResumedSkipsProbeAndCheckpoint(t *testing.T) {
+	payload := []byte("fully resumed payload bytes")
+	const fileID = "ResumeAll"
+	const fileName = "resume-all.bin"
+	var healthRequests atomic.Int64
+	var rangeRequests atomic.Int64
+
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/health":
+			healthRequests.Add(1)
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/files/"+fileID+"/download-plan":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"fileId": fileID, "fileName": fileName, "size": len(payload), "etag": `"resume-all"`,
+				"mirrors": []map[string]any{
+					{"url": server.URL + "/mirror-a/" + fileID + "/" + fileName, "maxParallel": 2, "supportsRange": true},
+					{"url": server.URL + "/mirror-b/" + fileID + "/" + fileName, "maxParallel": 2, "supportsRange": true},
+				},
+				"ranges": []map[string]any{
+					{"index": 0, "offset": 0, "end": 9, "size": 10, "primaryMirror": 0},
+					{"index": 1, "offset": 10, "end": len(payload) - 1, "size": len(payload) - 10, "primaryMirror": 1},
+				},
+			})
+		case strings.HasPrefix(r.URL.Path, "/mirror-"):
+			rangeRequests.Add(1)
+			http.Error(w, "fully resumed download must not request ranges", http.StatusServiceUnavailable)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	outputPath := filepath.Join(t.TempDir(), fileName)
+	partPath := outputPath + ".idoud.part"
+	statePath := partPath + ".json"
+	failIf(t, os.WriteFile(partPath, payload, 0o644) != nil, "seed part file")
+	state := downloadResumeState{
+		Version: 1, FileID: fileID, Size: int64(len(payload)), ETag: `"resume-all"`,
+		Completed: map[string]bool{"0-9": true, "10-" + strconv.Itoa(len(payload)-1): true},
+		Digests: map[string]string{
+			"0-9":                                downloadTestRangeDigest(payload[:10]),
+			"10-" + strconv.Itoa(len(payload)-1): downloadTestRangeDigest(payload[10:]),
+		},
+	}
+	stateBytes, err := json.Marshal(state)
+	requireNoError(t, err, "marshal checkpoint: %v")
+	failIf(t, os.WriteFile(statePath, stateBytes, 0o644) != nil, "seed checkpoint")
+
+	exitCode, stdout, stderr := captureRunOutput(t, []string{
+		"--download", "--verbose", "--server", server.URL, "--parallel", "2",
+		"--download-output", outputPath, server.URL + "/" + fileID + "/" + fileName,
+	})
+	failIf(t, exitCode != 0, "Run exitCode=%d stdout=%q stderr=%q", exitCode, stdout, stderr)
+	failIf(t, stdout != outputPath+"\n", "stdout=%q, want output path", stdout)
+
+	got, err := os.ReadFile(outputPath)
+	requireNoError(t, err, "read output: %v")
+	failIf(t, string(got) != string(payload), "output=%q, want %q", got, payload)
+	failIf(t, healthRequests.Load() != 0, "health requests=%d, want 0", healthRequests.Load())
+	failIf(t, rangeRequests.Load() != 0, "range requests=%d, want 0", rangeRequests.Load())
+	if info, err := os.Stat(statePath); !os.IsNotExist(err) {
+		t.Fatalf("checkpoint still exists after publication: %v (info=%v)", err, info)
+	}
+	if info, err := os.Stat(partPath); !os.IsNotExist(err) {
+		t.Fatalf("part file still exists after publication: %v (info=%v)", err, info)
+	}
+	failIf(t, !strings.Contains(stderr, "download phase=summary"), "stderr=%q, want phase summary", stderr)
+	// Route work is the deterministic gate: a rewrite of the checkpoint or a
+	// probe would either reconfigure routes or rewrite bytes, and both are
+	// proven absent by the zero health/range request counters and clean
+	// publication above.
+}
+
+// TestRunDownloadFullyResumedOversizedPartTruncates covers a fully resumed
+// checkpoint whose part file is longer than the planned size. Publication
+// must truncate to the exact planned size without any probe or range work.
+func TestRunDownloadFullyResumedOversizedPartTruncates(t *testing.T) {
+	payload := []byte("oversized resume payload")
+	const fileID = "ResumeOver"
+	const fileName = "resume-over.bin"
+	var healthRequests atomic.Int64
+	var rangeRequests atomic.Int64
+
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/health":
+			healthRequests.Add(1)
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/files/"+fileID+"/download-plan":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"fileId": fileID, "fileName": fileName, "size": len(payload),
+				"mirrors": []map[string]any{
+					{"url": server.URL + "/mirror-a/" + fileID + "/" + fileName, "maxParallel": 2, "supportsRange": true},
+					{"url": server.URL + "/mirror-b/" + fileID + "/" + fileName, "maxParallel": 2, "supportsRange": true},
+				},
+				"ranges": []map[string]any{
+					{"index": 0, "offset": 0, "end": 9, "size": 10, "primaryMirror": 0},
+					{"index": 1, "offset": 10, "end": len(payload) - 1, "size": len(payload) - 10, "primaryMirror": 1},
+				},
+			})
+		case strings.HasPrefix(r.URL.Path, "/mirror-"):
+			rangeRequests.Add(1)
+			http.Error(w, "fully resumed download must not request ranges", http.StatusServiceUnavailable)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	outputPath := filepath.Join(t.TempDir(), fileName)
+	partPath := outputPath + ".idoud.part"
+	statePath := partPath + ".json"
+	oversized := append(append([]byte(nil), payload...), []byte("STALE-EXTRA-BYTES")...)
+	failIf(t, os.WriteFile(partPath, oversized, 0o644) != nil, "seed oversized part file")
+	state := downloadResumeState{
+		Version: 1, FileID: fileID, Size: int64(len(payload)),
+		Completed: map[string]bool{"0-9": true, "10-" + strconv.Itoa(len(payload)-1): true},
+		Digests: map[string]string{
+			"0-9":                                downloadTestRangeDigest(payload[:10]),
+			"10-" + strconv.Itoa(len(payload)-1): downloadTestRangeDigest(payload[10:]),
+		},
+	}
+	stateBytes, err := json.Marshal(state)
+	requireNoError(t, err, "marshal checkpoint: %v")
+	failIf(t, os.WriteFile(statePath, stateBytes, 0o644) != nil, "seed checkpoint")
+
+	exitCode, stdout, stderr := captureRunOutput(t, []string{
+		"--download", "--server", server.URL, "--parallel", "2",
+		"--download-output", outputPath, server.URL + "/" + fileID + "/" + fileName,
+	})
+	failIf(t, exitCode != 0, "Run exitCode=%d stdout=%q stderr=%q", exitCode, stdout, stderr)
+	failIf(t, stdout != outputPath+"\n", "stdout=%q, want output path", stdout)
+
+	got, err := os.ReadFile(outputPath)
+	requireNoError(t, err, "read output: %v")
+	failIf(t, string(got) != string(payload), "output=%q, want exact %d-byte payload", got, len(payload))
+	failIf(t, healthRequests.Load() != 0, "health requests=%d, want 0", healthRequests.Load())
+	failIf(t, rangeRequests.Load() != 0, "range requests=%d, want 0", rangeRequests.Load())
+}
+
+// TestDownloadResumeRejectsFullSizeStalePart pins checkpoint integrity. A
+// checkpoint that marks every range complete is not enough to publish a
+// same-length part file: each resumed range must match the digest recorded
+// when its bytes were written. A stale part, a legacy checkpoint without
+// digests, and a partially stale part are refetched; a matching checkpoint is
+// the control that still publishes without any range GET.
+func TestDownloadResumeRejectsFullSizeStalePart(t *testing.T) {
+	payload := make([]byte, 96)
+	for i := range payload {
+		payload[i] = byte(i*7 + 3)
+	}
+	ranges := []protocol.DownloadRange{
+		{Index: 0, Offset: 0, End: 31, Size: 32, PrimaryMirror: 0},
+		{Index: 1, Offset: 32, End: 63, Size: 32, PrimaryMirror: 0},
+		{Index: 2, Offset: 64, End: 95, Size: 32, PrimaryMirror: 0},
+	}
+	rangeDigest := func(r protocol.DownloadRange) string {
+		return downloadTestRangeDigest(payload[r.Offset : r.End+1])
+	}
+	allDigests := make(map[string]string, len(ranges))
+	for _, r := range ranges {
+		allDigests[downloadRangeKey(r)] = rangeDigest(r)
+	}
+	stale := bytes.Repeat([]byte{0xa5}, len(payload))
+	partial := bytes.Repeat([]byte{0xa5}, len(payload))
+	copy(partial, payload[:32])
+
+	for _, tc := range []struct {
+		name       string
+		part       []byte
+		digests    map[string]string
+		wantRanges map[int]bool
+	}{
+		{
+			name:       "mismatched digests refetch every range",
+			part:       stale,
+			digests:    allDigests,
+			wantRanges: map[int]bool{0: true, 1: true, 2: true},
+		},
+		{
+			name:       "legacy checkpoint without digests refetches every range",
+			part:       stale,
+			digests:    nil,
+			wantRanges: map[int]bool{0: true, 1: true, 2: true},
+		},
+		{
+			name:       "verified range is kept while stale ranges are refetched",
+			part:       partial,
+			digests:    map[string]string{downloadRangeKey(ranges[0]): rangeDigest(ranges[0])},
+			wantRanges: map[int]bool{1: true, 2: true},
+		},
+		{
+			name:       "matching checkpoint publishes without range GETs",
+			part:       payload,
+			digests:    allDigests,
+			wantRanges: nil,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			requests := make(map[int]int)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				start, end, ok := parseTestRange(r.Header.Get("Range"))
+				if !ok || start < 0 || end < start || end >= len(payload) {
+					http.Error(w, "range required", http.StatusRequestedRangeNotSatisfiable)
+					return
+				}
+				mu.Lock()
+				requests[start]++
+				mu.Unlock()
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
+				w.Header().Set("Content-Length", strconv.Itoa(end-start+1))
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(payload[start : end+1])
+			}))
+			defer server.Close()
+
+			plan := protocol.DownloadPlan{
+				FileID: "StalePart1", FileName: "stale.bin", Size: int64(len(payload)), ETag: `"stale-v1"`,
+				Mirrors: []protocol.DownloadMirror{{Index: 0, URL: server.URL, MaxParallel: 3, SupportsRange: true}},
+				Ranges:  ranges,
+			}
+			outputPath := filepath.Join(t.TempDir(), "stale.bin")
+			partPath := outputPath + ".idoud.part"
+			statePath := partPath + ".json"
+			failIf(t, os.WriteFile(partPath, tc.part, 0o644) != nil, "seed part file")
+			completed := make(map[string]bool, len(ranges))
+			for _, r := range ranges {
+				completed[downloadRangeKey(r)] = true
+			}
+			requireNoError(t, saveDownloadResumeState(statePath, downloadResumeState{
+				Version: 1, FileID: plan.FileID, Size: plan.Size, ETag: plan.ETag,
+				Completed: completed, Digests: tc.digests,
+			}), "seed checkpoint: %v")
+
+			d := &downloader{opts: options{parallel: 3, retries: 0, requestTimeout: 2 * time.Second}, client: server.Client()}
+			requireNoError(t, d.downloadPlanToFile(context.Background(), plan, outputPath), "downloadPlanToFile: %v")
+			got, err := os.ReadFile(outputPath)
+			requireNoError(t, err, "read output: %v")
+			if !bytes.Equal(got, payload) {
+				t.Fatalf("output=%x, want %x", got, payload)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if tc.wantRanges == nil {
+				if len(requests) != 0 {
+					t.Fatalf("range requests=%v, want none", requests)
+				}
+			} else {
+				for index, r := range ranges {
+					want := 0
+					if tc.wantRanges[index] {
+						want = 1
+					}
+					if got := requests[int(r.Offset)]; got != want {
+						t.Fatalf("range %d requests=%d, want %d (all=%v)", index, got, want, requests)
+					}
+				}
+			}
+			if _, err := os.Stat(statePath); !os.IsNotExist(err) {
+				t.Fatalf("checkpoint still exists after publication: %v", err)
+			}
+		})
+	}
+}
+
+// finalByteErrorReader returns every payload byte and reports err on the same
+// Read that completes the payload. A net/http body can surface a transport or
+// checksum failure that way; io.CopyN used to discard it whenever the byte
+// count was exact.
+type finalByteErrorReader struct {
+	data []byte
+	err  error
+}
+
+func (r *finalByteErrorReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	if len(r.data) == 0 {
+		return n, r.err
+	}
+	return n, nil
+}
+
+func (r *finalByteErrorReader) Close() error { return nil }
+
+func TestDownloadFinalByteReadErrorIsNotCheckpointed(t *testing.T) {
+	payload := []byte("final-byte")
+	finalErr := errors.New("transport failed on final byte")
+	rangeSpec := protocol.DownloadRange{Index: 0, Offset: 0, End: int64(len(payload) - 1), Size: int64(len(payload)), PrimaryMirror: 0}
+	plan := protocol.DownloadPlan{
+		FileID: "FinalByte1", FileName: "final.bin", Size: int64(len(payload)), ETag: `"v1"`,
+		Mirrors: []protocol.DownloadMirror{{Index: 0, URL: "https://mirror.example/final.bin", MaxParallel: 1, SupportsRange: true}},
+		Ranges:  []protocol.DownloadRange{rangeSpec},
+	}
+	rangeResponse := func(body io.ReadCloser) *http.Response {
+		return &http.Response{
+			StatusCode:    http.StatusPartialContent,
+			ContentLength: int64(len(payload)),
+			Header: http.Header{
+				"Content-Range": []string{fmt.Sprintf("bytes 0-%d/%d", len(payload)-1, len(payload))},
+			},
+			Body: body,
+		}
+	}
+	failing := &downloader{
+		opts: options{parallel: 1, retries: 0, requestTimeout: time.Second},
+		client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return rangeResponse(&finalByteErrorReader{data: append([]byte(nil), payload...), err: finalErr}), nil
+		})},
+	}
+	outputPath := filepath.Join(t.TempDir(), "final.bin")
+	statePath := outputPath + ".idoud.part.json"
+	err := failing.downloadPlanToFile(context.Background(), plan, outputPath)
+	if !errors.Is(err, finalErr) {
+		t.Fatalf("downloadPlanToFile error=%v, want final-byte read error", err)
+	}
+	state := loadDownloadResumeState(statePath)
+	key := downloadRangeKey(rangeSpec)
+	failIf(t, state.Completed[key], "failed range was checkpointed as completed")
+	failIf(t, state.Digests[key] != "", "failed range checkpointed digest %q", state.Digests[key])
+
+	// The part file already holds every byte, but without a checkpoint digest
+	// the next attempt must refetch the range instead of trusting those bytes.
+	var refetches atomic.Int64
+	healthy := &downloader{
+		opts: options{parallel: 1, retries: 0, requestTimeout: time.Second},
+		client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			refetches.Add(1)
+			return rangeResponse(io.NopCloser(bytes.NewReader(payload))), nil
+		})},
+	}
+	requireNoError(t, healthy.downloadPlanToFile(context.Background(), plan, outputPath), "resume download: %v")
+	failIf(t, refetches.Load() != 1, "range requests=%d, want 1", refetches.Load())
+	got, err := os.ReadFile(outputPath)
+	requireNoError(t, err, "read output: %v")
+	failIf(t, !bytes.Equal(got, payload), "output=%q, want %q", got, payload)
+}
+
+// TestDownloadAdaptiveWorkersUseRealTransport runs the production client
+// construction path against a loopback server. A plan that advertises more
+// than the legacy 32 slots on one node origin must actually open those range
+// GETs: the per-origin route gate still enforces maxParallel, but the shared
+// transport's connection bound must not be lower than the adaptive ceiling.
+func TestDownloadAdaptiveWorkersUseRealTransport(t *testing.T) {
+	const (
+		fileID   = "AdaptiveTransport1"
+		fileName = "adaptive-transport.bin"
+		workers  = 48
+	)
+	payload := make([]byte, workers)
+	for i := range payload {
+		payload[i] = byte(i)
+	}
+	ranges := make([]map[string]any, workers)
+	for i := range ranges {
+		ranges[i] = map[string]any{"index": i, "offset": i, "end": i, "size": 1, "primaryMirror": 0}
+	}
+
+	var active, peak, requests atomic.Int64
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseAll := func() { releaseOnce.Do(func() { close(release) }) }
+	fallback := time.AfterFunc(5*time.Second, releaseAll)
+	defer fallback.Stop()
+
+	var nodeServer, masterServer *httptest.Server
+	nodeServer = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/health":
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/files/"+fileID+"/download-plan":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"fileId": fileID, "fileName": fileName, "size": workers,
+				"mirrors": []map[string]any{
+					{"index": 0, "nodeId": "node", "url": nodeServer.URL + "/file", "maxParallel": workers, "supportsRange": true, "failoverPriority": 1},
+					{"index": 1, "url": masterServer.URL + "/file?fallback=master", "maxParallel": 4, "supportsRange": true},
+				},
+				"ranges": ranges,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/file":
+			start, end, ok := parseTestRange(r.Header.Get("Range"))
+			if !ok || start != end || start < 0 || end >= workers {
+				http.Error(w, "range required", http.StatusRequestedRangeNotSatisfiable)
+				return
+			}
+			requests.Add(1)
+			n := active.Add(1)
+			for {
+				old := peak.Load()
+				if n <= old || peak.CompareAndSwap(old, n) {
+					break
+				}
+			}
+			if n == workers {
+				releaseAll()
+			}
+			<-release
+			active.Add(-1)
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, workers))
+			w.Header().Set("Content-Length", "1")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[start : end+1])
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer nodeServer.Close()
+	masterServer = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/health" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.Error(w, "node mirror must serve every range", http.StatusServiceUnavailable)
+	}))
+	defer masterServer.Close()
+
+	outputPath := filepath.Join(t.TempDir(), fileName)
+	exitCode, stdout, stderr := captureRunOutput(t, []string{
+		"--download", "--server", nodeServer.URL, "--download-output", outputPath,
+		nodeServer.URL + "/" + fileID + "/" + fileName,
+	})
+	if exitCode != 0 {
+		t.Fatalf("Run exitCode=%d stdout=%q stderr=%q", exitCode, stdout, stderr)
+	}
+	if stdout != outputPath+"\n" {
+		t.Fatalf("stdout=%q, want output path", stdout)
+	}
+	if got := peak.Load(); got != workers {
+		t.Fatalf("peak range concurrency=%d, want %d (transport capped the adaptive workers)", got, workers)
+	}
+	got, err := os.ReadFile(outputPath)
+	requireNoError(t, err, "read output: %v")
+	failIf(t, !bytes.Equal(got, payload), "output=%q, want %q", got, payload)
+	failIf(t, requests.Load() != workers, "range requests=%d, want %d", requests.Load(), workers)
 }

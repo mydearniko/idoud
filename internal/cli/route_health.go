@@ -15,8 +15,11 @@ import (
 const (
 	routeProbeTimeout       = 2 * time.Second
 	routeProbeJoinGrace     = 250 * time.Millisecond
+	routeProbeEscalateAfter = 500 * time.Millisecond
 	routeFailureBaseBackoff = 30 * time.Second
 	routeFailureMaxBackoff  = 2 * time.Minute
+	// Short transfers can justify a brief startup wait for the public origin.
+	uploadCanonicalJoinMaxChunks = 5
 )
 
 type routeCircuitState struct {
@@ -157,13 +160,13 @@ func (s *routeCircuitSet) failure(raw string, status int, err error) {
 	s.mu.Unlock()
 }
 
-func (s *routeCircuitSet) probing(raw string, until time.Time) {
+func (s *routeCircuitSet) probing(raw string, until time.Time) routeCircuitState {
 	if s == nil || until.IsZero() {
-		return
+		return routeCircuitState{}
 	}
 	key := routeOriginKey(raw)
 	if key == "" {
-		return
+		return routeCircuitState{}
 	}
 	s.mu.Lock()
 	state := s.states[key]
@@ -172,6 +175,22 @@ func (s *routeCircuitSet) probing(raw string, until time.Time) {
 	}
 	s.states[key] = state
 	s.mu.Unlock()
+	return state
+}
+
+// A health response must not clear a circuit changed by a newer request.
+func (s *routeCircuitSet) probeSuccess(raw string, pending routeCircuitState) bool {
+	if s == nil {
+		return false
+	}
+	key := routeOriginKey(raw)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if state, ok := s.states[key]; !ok || state != pending {
+		return false
+	}
+	delete(s.states, key)
+	return true
 }
 
 type routeLimiter struct {
@@ -181,10 +200,11 @@ type routeLimiter struct {
 type routeLimiterSet struct {
 	mu     sync.Mutex
 	limits map[string]*routeLimiter
+	nodes  map[string]*routeLimiter
 }
 
 func newRouteLimiterSet() *routeLimiterSet {
-	return &routeLimiterSet{limits: make(map[string]*routeLimiter)}
+	return &routeLimiterSet{limits: make(map[string]*routeLimiter), nodes: make(map[string]*routeLimiter)}
 }
 
 func (s *routeLimiterSet) configure(targets []uploadRouteTarget) {
@@ -201,10 +221,49 @@ func (s *routeLimiterSet) configure(targets []uploadRouteTarget) {
 		if key == "" {
 			continue
 		}
-		if existing := s.limits[key]; existing != nil && cap(existing.sem) == target.maxParallel {
-			continue
+		if existing := s.limits[key]; existing == nil {
+			s.limits[key] = &routeLimiter{sem: make(chan struct{}, target.maxParallel)}
 		}
-		s.limits[key] = &routeLimiter{sem: make(chan struct{}, target.maxParallel)}
+		// Aliases of one physical node share its configured limit. The
+		// node-wide gate keeps N aliases from multiplying advertised capacity.
+		if nodeKey := uploadPhysicalNodeKey(target); nodeKey != "" {
+			if existing := s.nodes[nodeKey]; existing == nil {
+				s.nodes[nodeKey] = &routeLimiter{sem: make(chan struct{}, target.maxParallel)}
+			}
+		}
+	}
+}
+
+func (s *routeLimiterSet) acquireTarget(ctx context.Context, target uploadRouteTarget) (func(), error) {
+	if s == nil {
+		return func() {}, nil
+	}
+	nodeKey := uploadPhysicalNodeKey(target)
+	s.mu.Lock()
+	nodeLimit := s.nodes[nodeKey]
+	s.mu.Unlock()
+	if nodeLimit == nil || nodeKey == "" {
+		return s.acquire(ctx, target.rawURL)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case nodeLimit.sem <- struct{}{}:
+		releaseOrigin, err := s.acquire(ctx, target.rawURL)
+		if err != nil {
+			<-nodeLimit.sem
+			return nil, err
+		}
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				releaseOrigin()
+				<-nodeLimit.sem
+			})
+		}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 }
 
@@ -261,6 +320,29 @@ func scheduledPrimaryNodeKeys(src *sourceFile, targets []uploadRouteTarget) map[
 			required[key] = struct{}{}
 		}
 	}
+	if src != nil && len(src.uploadAliasTargets) > 0 {
+		for _, index := range src.uploadTargetSchedule {
+			if index < 0 || index >= len(src.uploadAliasTargets) {
+				continue
+			}
+			for _, target := range src.uploadAliasTargets[index] {
+				if key := uploadPhysicalNodeKey(target); key != "" {
+					required[key] = struct{}{}
+				}
+			}
+		}
+		if len(required) > 0 {
+			return required
+		}
+		for _, group := range src.uploadAliasTargets {
+			for _, target := range group {
+				if key := uploadPhysicalNodeKey(target); key != "" {
+					required[key] = struct{}{}
+				}
+			}
+		}
+		return required
+	}
 	if src != nil && len(src.uploadTargetSchedule) > 0 {
 		for _, index := range src.uploadTargetSchedule {
 			add(index)
@@ -274,8 +356,85 @@ func scheduledPrimaryNodeKeys(src *sourceFile, targets []uploadRouteTarget) map[
 }
 
 type uploadRouteProbeResult struct {
+	origin       string
 	physicalNode string
 	success      bool
+	stage        int
+}
+
+type uploadRouteProbeTarget struct {
+	uploadRouteTarget
+	stage int
+}
+
+// uploadAliasNodeGroups returns the deduplicated aliases of every scheduled
+// primary node, with the public origin first. Probe staging uses the first two
+// entries of each group; the rest are deferred until a first-tier result says
+// they are needed.
+func uploadAliasNodeGroups(src *sourceFile, requiredNodes map[string]struct{}) map[string][]uploadRouteTarget {
+	groups := make(map[string][]uploadRouteTarget, len(requiredNodes))
+	if src == nil {
+		return groups
+	}
+	for _, group := range src.uploadAliasTargets {
+		if len(group) == 0 {
+			continue
+		}
+		key := uploadPhysicalNodeKey(group[0])
+		if _, needed := requiredNodes[key]; !needed {
+			continue
+		}
+		seen := make(map[string]struct{}, len(group))
+		for _, target := range group {
+			origin := routeOriginKey(target.rawURL)
+			if origin == "" {
+				continue
+			}
+			if _, duplicate := seen[origin]; duplicate {
+				continue
+			}
+			seen[origin] = struct{}{}
+			groups[key] = append(groups[key], target)
+		}
+	}
+	return groups
+}
+
+// uploadRouteProbeStage returns 0 for the initial wave (public origin and one
+// sibling of each primary node) and 1 for deferred siblings. Non-alias plans
+// keep the legacy behavior: every candidate is in the initial wave.
+func uploadRouteProbeStage(target uploadRouteTarget, groups map[string][]uploadRouteTarget) int {
+	origin := routeOriginKey(target.rawURL)
+	found := false
+	for _, group := range groups {
+		for i, candidate := range group {
+			if origin != routeOriginKey(candidate.rawURL) {
+				continue
+			}
+			found = true
+			// First-tier membership in any node wins: a duplicate origin
+			// appearing as a deferred sibling elsewhere must not be demoted.
+			if i < 2 {
+				return 0
+			}
+		}
+	}
+	if found {
+		return 1
+	}
+	// A target outside a known alias group keeps its legacy initial-wave lane.
+	return 0
+}
+
+func uploadRouteProbeNodeHealthy(result uploadRouteProbeResult, node string, ready map[string]struct{}) bool {
+	if _, done := ready[node]; done {
+		return true
+	}
+	if result.success {
+		ready[node] = struct{}{}
+		return true
+	}
+	return false
 }
 
 func uploadRouteProbeJoinNeeded(u *uploader, src *sourceFile, targets []uploadRouteTarget) bool {
@@ -323,16 +482,27 @@ func (u *uploader) waitForUploadRouteProbeJoin(
 	results <-chan uploadRouteProbeResult,
 	pendingResults int,
 	started time.Time,
+	canonicalPending map[string]struct{},
 ) {
-	if pendingResults < 1 || !uploadRouteProbeJoinNeeded(u, src, targets) {
+	needsJoin := func() bool {
+		// Alias origins share one physical node cap, so legacy per-origin
+		// capacity accounting would overcount them. Only the bounded short /
+		// p1 canonical wait applies to an alias plan.
+		if u != nil && u.aliasPlan {
+			return len(canonicalPending) > 0
+		}
+		return uploadRouteProbeJoinNeeded(u, src, targets)
+	}
+	if pendingResults < 1 || !needsJoin() {
 		return
 	}
 	timer := time.NewTimer(routeProbeJoinGrace)
 	defer timer.Stop()
 	u.logf("route probe join start elapsed=%s pending_routes=%d grace=%s", time.Since(started), pendingResults, routeProbeJoinGrace)
-	for pendingResults > 0 && uploadRouteProbeJoinNeeded(u, src, targets) {
+	for pendingResults > 0 && needsJoin() {
 		select {
-		case <-results:
+		case result := <-results:
+			delete(canonicalPending, result.origin)
 			pendingResults--
 		case <-timer.C:
 			u.logf("route probe join timeout elapsed=%s pending_routes=%d", time.Since(started), pendingResults)
@@ -354,9 +524,23 @@ func (u *uploader) probeUploadRoutes(ctx context.Context, src *sourceFile) {
 	if len(targets) == 0 {
 		targets = legacyUploadRouteTargets(src)
 	}
+	requiredNodes := scheduledPrimaryNodeKeys(src, targets)
+	if u.aliasPlan && src.knownSize && src.size > 0 && src.size <= u.opts.chunkSize && len(targets) > 0 {
+		// Only part zero can use a primary route for this transfer. Keep all
+		// its sibling aliases, but don't probe or await unrelated nodes.
+		preferred := scheduledUploadRouteIndex(src, len(targets), 0)
+		if key := uploadPhysicalNodeKey(targets[preferred]); key != "" {
+			requiredNodes = map[string]struct{}{key: {}}
+		}
+	}
 	unique := make([]uploadRouteTarget, 0, len(targets))
 	seen := make(map[string]struct{}, len(targets))
 	for _, target := range targets {
+		if u.aliasPlan {
+			if _, needed := requiredNodes[uploadPhysicalNodeKey(target)]; !needed {
+				continue
+			}
+		}
 		key := routeOriginKey(target.rawURL)
 		if key == "" {
 			continue
@@ -370,32 +554,47 @@ func (u *uploader) probeUploadRoutes(ctx context.Context, src *sourceFile) {
 	if len(unique) == 0 {
 		return
 	}
-	requiredNodes := scheduledPrimaryNodeKeys(src, targets)
-	pendingByNode := make(map[string]int, len(requiredNodes))
+
+	aliasGroups := uploadAliasNodeGroups(src, requiredNodes)
+	canonical := make(map[string]struct{}, len(aliasGroups))
+	for _, group := range aliasGroups {
+		if len(group) > 1 {
+			canonical[routeOriginKey(group[0].rawURL)] = struct{}{}
+		}
+	}
+	var canonicalPending map[string]struct{}
+	if shouldJoinCanonicalUploadProbe(u, src) && len(canonical) > 0 {
+		canonicalPending = canonical
+	}
+	staged := make([]uploadRouteProbeTarget, 0, len(unique))
+	initialCount := 0
 	for _, target := range unique {
-		key := uploadPhysicalNodeKey(target)
-		if _, required := requiredNodes[key]; required {
-			pendingByNode[key]++
+		stage := uploadRouteProbeStage(target, aliasGroups)
+		staged = append(staged, uploadRouteProbeTarget{uploadRouteTarget: target, stage: stage})
+		if stage == 0 {
+			initialCount++
 		}
 	}
 
-	// Mark every candidate unavailable until its own probe succeeds. Readiness
-	// requires one healthy alias for every physical node used by the schedule;
-	// additional aliases keep probing in the background and rejoin independently.
-	// A one-node plan therefore remains ready after its first healthy alias.
-	probeDeadline := time.Now().Add(routeProbeTimeout)
-	for _, target := range unique {
-		u.routes.probing(target.rawURL, probeDeadline)
-	}
+	// One deadline covers the whole probe phase, including siblings escalated
+	// later. Routes are marked pending only when their probe is actually
+	// launched, so a never-launched deferred sibling stays eligible on retry.
 	started := time.Now()
-	u.logf("route probe start active=%d required_nodes=%d timeout=%s", len(unique), len(requiredNodes), routeProbeTimeout)
+	probeDeadline := started.Add(routeProbeTimeout)
+	u.logf("route probe start active=%d initial=%d deferred=%d required_nodes=%d timeout=%s",
+		len(unique), initialCount, len(unique)-initialCount, len(requiredNodes), routeProbeTimeout)
 	results := make(chan uploadRouteProbeResult, len(unique))
-	for order, target := range unique {
-		go func(target uploadRouteTarget, order int) {
+	launch := func(at uploadRouteProbeTarget, order int) {
+		target := at.uploadRouteTarget
+		stage := at.stage
+		pending := u.routes.probing(target.rawURL, probeDeadline)
+		go func() {
 			origin := routeOriginKey(target.rawURL)
 			physicalNode := uploadPhysicalNodeKey(target)
 			success := false
-			defer func() { results <- uploadRouteProbeResult{physicalNode: physicalNode, success: success} }()
+			defer func() {
+				results <- uploadRouteProbeResult{origin: origin, physicalNode: physicalNode, success: success, stage: stage}
+			}()
 			if target.parsedURL == nil {
 				u.routes.failure(target.rawURL, http.StatusServiceUnavailable, errors.New("invalid route URL"))
 				return
@@ -405,9 +604,9 @@ func (u *uploader) probeUploadRoutes(ctx context.Context, src *sourceFile) {
 			health.RawPath = ""
 			health.RawQuery = ""
 			health.Fragment = ""
-			probeCtx, cancel := context.WithTimeout(ctx, routeProbeTimeout)
+			requestCtx, cancel := context.WithDeadline(ctx, probeDeadline)
 			defer cancel()
-			req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, health.String(), nil)
+			req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, health.String(), nil)
 			if err != nil {
 				u.routes.failure(target.rawURL, http.StatusServiceUnavailable, err)
 				return
@@ -423,49 +622,103 @@ func (u *uploader) probeUploadRoutes(ctx context.Context, src *sourceFile) {
 			resp, err := client.Do(req)
 			if err != nil {
 				u.routes.failure(target.rawURL, 0, err)
-				u.logf("route probe failed origin=%s err=%v", origin, err)
+				u.logf("route probe failed origin=%s stage=%d err=%v", origin, stage, err)
 				return
 			}
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 			_ = resp.Body.Close()
 			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 				u.routes.failure(target.rawURL, http.StatusServiceUnavailable, &requestError{status: resp.StatusCode})
-				u.logf("route probe failed origin=%s status=%d", origin, resp.StatusCode)
+				u.logf("route probe failed origin=%s stage=%d status=%d", origin, stage, resp.StatusCode)
 				return
 			}
-			u.routes.success(target.rawURL)
-			success = true
-			u.logf("route probe healthy origin=%s elapsed=%s", origin, time.Since(started))
-		}(target, order)
+			success = u.routes.probeSuccess(target.rawURL, pending)
+			if success {
+				u.logf("route probe healthy origin=%s stage=%d elapsed=%s", origin, stage, time.Since(started))
+			}
+		}()
+	}
+	for i := range unique {
+		if staged[i].stage == 0 {
+			launch(staged[i], i)
+		}
 	}
 
 	if len(requiredNodes) == 0 {
 		u.logf("route probe ready elapsed=%s required_nodes=0", time.Since(started))
 		return
 	}
-	satisfied := make(map[string]struct{}, len(requiredNodes))
-	for remaining := len(unique); remaining > 0; remaining-- {
+	// Track first-tier results per node. Deferred siblings stay unprobed until
+	// neither first-tier route is healthy, which can happen by quick failure
+	// or by a stalled first probe while its partner has already failed.
+	firstPending := make(map[string]int, len(requiredNodes))
+	for _, at := range staged {
+		if at.stage == 0 {
+			node := uploadPhysicalNodeKey(at.uploadRouteTarget)
+			if _, required := requiredNodes[node]; required {
+				firstPending[node]++
+			}
+		}
+	}
+	ready := make(map[string]struct{}, len(requiredNodes))
+	pending := initialCount
+	escalated := make(map[string]bool, len(requiredNodes))
+	escalate := time.NewTimer(routeProbeEscalateAfter)
+	defer escalate.Stop()
+	escalateNode := func(node, reason string) {
+		if escalated[node] {
+			return
+		}
+		if _, healthy := ready[node]; healthy {
+			return
+		}
+		escalated[node] = true
+		for i, at := range staged {
+			if at.stage == 1 && uploadPhysicalNodeKey(at.uploadRouteTarget) == node {
+				launch(at, i)
+				pending++
+			}
+		}
+		u.logf("route probe escalated node=%s elapsed=%s reason=%s", node, time.Since(started), reason)
+	}
+	finish := func(result uploadRouteProbeResult) {
+		delete(canonicalPending, result.origin)
+		if _, required := requiredNodes[result.physicalNode]; !required {
+			return
+		}
+		if firstPending[result.physicalNode] > 0 {
+			firstPending[result.physicalNode]--
+		}
+		if uploadRouteProbeNodeHealthy(result, result.physicalNode, ready) {
+			// Only the canonical's own completion clears its bounded wait; a
+			// sibling becoming healthy must not release the canonical join.
+			return
+		}
+		if firstPending[result.physicalNode] == 0 {
+			// Both first-tier routes of this node failed: no reason to wait
+			// for the deadline, escalate immediately.
+			escalateNode(result.physicalNode, "failed")
+		}
+	}
+	for pending > 0 {
 		select {
 		case result := <-results:
-			if _, required := requiredNodes[result.physicalNode]; !required {
-				continue
-			}
-			if pendingByNode[result.physicalNode] > 0 {
-				pendingByNode[result.physicalNode]--
-			}
-			if result.success {
-				satisfied[result.physicalNode] = struct{}{}
-			}
-			if len(satisfied) == len(requiredNodes) {
-				u.logf("route probe ready elapsed=%s healthy_nodes=%d pending_routes=%d", time.Since(started), len(satisfied), remaining-1)
-				u.waitForUploadRouteProbeJoin(ctx, src, targets, results, remaining-1, started)
+			pending--
+			finish(result)
+			if len(ready) == len(requiredNodes) {
+				u.logf("route probe ready elapsed=%s healthy_nodes=%d pending_routes=%d", time.Since(started), len(ready), pending)
+				u.waitForUploadRouteProbeJoin(ctx, src, targets, results, pending, started, canonicalPending)
 				return
 			}
-			if pendingByNode[result.physicalNode] == 0 {
-				if _, healthy := satisfied[result.physicalNode]; !healthy {
-					u.logf("route probe node unavailable elapsed=%s healthy_nodes=%d required_nodes=%d", time.Since(started), len(satisfied), len(requiredNodes))
-					return
+		case <-escalate.C:
+			// Any node still unready at the deadline gets its deferred siblings,
+			// including two hung first-tier probes. The hung probes keep running
+			// under the shared deadline and are not cancelled here.
+			for node := range requiredNodes {
+				if _, healthy := ready[node]; healthy {
+					continue
 				}
+				escalateNode(node, "stalled")
 			}
 		case <-ctx.Done():
 			u.logf("route probe stopped elapsed=%s err=%v", time.Since(started), ctx.Err())
@@ -500,6 +753,18 @@ func scheduledUploadRouteIndex(src *sourceFile, targetCount int, chunkIndex int6
 	if targetCount <= 1 || chunkIndex < 0 {
 		return 0
 	}
+	if src != nil && len(src.uploadAliasTargets) > 0 {
+		nodeIndex := int(chunkIndex % int64(len(src.uploadAliasTargets)))
+		if len(src.uploadTargetSchedule) > 0 {
+			nodeIndex = src.uploadTargetSchedule[int(chunkIndex%int64(len(src.uploadTargetSchedule)))]
+		}
+		for i, target := range legacyOrPrimaryTargets(src, targetCount) {
+			if target.nodeIndex == nodeIndex {
+				return i
+			}
+		}
+		return 0
+	}
 	if src != nil && len(src.uploadTargetSchedule) > 0 {
 		idx := src.uploadTargetSchedule[int(chunkIndex%int64(len(src.uploadTargetSchedule)))]
 		if idx >= 0 && idx < targetCount {
@@ -507,6 +772,27 @@ func scheduledUploadRouteIndex(src *sourceFile, targetCount int, chunkIndex int6
 		}
 	}
 	return int(chunkIndex % int64(targetCount))
+}
+
+func legacyOrPrimaryTargets(src *sourceFile, targetCount int) []uploadRouteTarget {
+	if src != nil && len(src.uploadRouteTargets) == targetCount {
+		return src.uploadRouteTargets
+	}
+	return legacyUploadRouteTargets(src)
+}
+
+// scheduledUploadCandidates keeps the public origin first, with healthy
+// siblings available before cross-node failover. The node cap and Retry-After
+// apply to the whole group. Rotating healthy origins regressed READY under
+// matched production load.
+func scheduledUploadCandidates(src *sourceFile, primary []uploadRouteTarget, preferred int) []uploadRouteTarget {
+	if preferred >= 0 && preferred < len(primary) {
+		node := primary[preferred].nodeIndex
+		if node >= 0 && node < len(src.uploadAliasTargets) && len(src.uploadAliasTargets[node]) > 0 {
+			return src.uploadAliasTargets[node]
+		}
+	}
+	return uploadRouteCandidatesForNode(primary, preferred)
 }
 
 func uploadRouteCandidatesForNode(targets []uploadRouteTarget, preferred int) []uploadRouteTarget {
@@ -529,6 +815,21 @@ func uploadRouteCandidatesForNode(targets []uploadRouteTarget, preferred int) []
 		out = append(out, target)
 	}
 	return out
+}
+
+// shouldJoinCanonicalUploadProbe controls the extra startup wait, not the
+// order of data routes. Longer uploads can start on an already healthy alias.
+func shouldJoinCanonicalUploadProbe(u *uploader, src *sourceFile) bool {
+	if u == nil || src == nil || !u.aliasPlan || len(src.uploadAliasTargets) == 0 {
+		return false
+	}
+	if u.effectiveUploadParallel() <= 1 {
+		return true
+	}
+	if !src.knownSize || src.size <= 0 || u.opts.chunkSize <= 0 {
+		return false
+	}
+	return (src.size-1)/u.opts.chunkSize < uploadCanonicalJoinMaxChunks
 }
 
 func firstAvailableUploadRoute(routes *routeCircuitSet, targets []uploadRouteTarget) (uploadRouteTarget, bool) {
@@ -558,7 +859,7 @@ func (u *uploader) selectUploadRoute(src *sourceFile, chunkIndex int64) (uploadR
 	if u != nil {
 		routes = u.routes
 	}
-	if target, ok := firstAvailableUploadRoute(routes, uploadRouteCandidatesForNode(primary, preferred)); ok {
+	if target, ok := firstAvailableUploadRoute(routes, scheduledUploadCandidates(src, primary, preferred)); ok {
 		return target, nil
 	}
 	if target, ok := firstAvailableUploadRoute(routes, src.uploadFallbackTargets); ok {

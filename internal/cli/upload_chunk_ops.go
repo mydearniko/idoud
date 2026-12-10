@@ -241,7 +241,9 @@ func (u *uploader) doChunkAttempt(
 		return "", 0, errors.New("missing chunk upload function")
 	}
 	hedgeDelay := u.opts.hedgeDelay
-	if finalChunk || hedgeDelay <= 0 {
+	// Alias plans use failover, not speculative duplicate PUTs. Legacy plans
+	// keep their original opt-in hedge behavior.
+	if finalChunk || hedgeDelay <= 0 || (u != nil && u.aliasPlan) {
 		body, status, err := fn(ctx, attempt)
 		u.debugChunkAttempt(status, err)
 		return body, status, err
@@ -445,6 +447,7 @@ func (u *uploader) uploadPUTWithTimeout(
 		}
 	}
 	var wroteRequestAt atomic.Int64
+	var wroteRequestMono atomic.Int64
 	var wroteHeadersAt atomic.Int64
 	var getConnAt atomic.Int64
 	var dnsStartedAt atomic.Int64
@@ -511,6 +514,7 @@ func (u *uploader) uploadPUTWithTimeout(
 				if info.Err == nil {
 					now := time.Now()
 					if wroteRequestAt.CompareAndSwap(0, now.UnixNano()) {
+						wroteRequestMono.CompareAndSwap(0, monotonicNowNS())
 						if startedAt := wroteHeadersAt.Load(); startedAt > 0 && contentLength > 0 {
 							if d, dbg := now.Sub(time.Unix(0, startedAt)), u.dbg; dbg != nil {
 								debugRecordDuration(&dbg.bodySendNanos, &dbg.bodySendCount, &dbg.bodySendMaxNanos, d)
@@ -531,7 +535,7 @@ func (u *uploader) uploadPUTWithTimeout(
 			return "", 0, &requestError{cause: err, route: target.rawURL, fallback: target.fallback, master: target.master}
 		}
 		routeWaitStarted := time.Now()
-		releaseRoute, err = u.routeLimits.acquire(ctx, target.rawURL)
+		releaseRoute, err = u.routeLimits.acquireTarget(ctx, target)
 		if d, dbg := time.Since(routeWaitStarted), u.dbg; dbg != nil {
 			debugRecordDuration(&dbg.routeWaitNanos, &dbg.routeWaitCount, &dbg.routeWaitMaxNanos, d)
 		}
@@ -607,9 +611,50 @@ func (u *uploader) uploadPUTWithTimeout(
 		debugRecordDuration(&dbg.reqBuildNanos, &dbg.reqBuildCount, &dbg.reqBuildMaxNanos, d)
 	}
 
+	// One receipt per completed chunk PUT attempt, success or failure, so the
+	// strict acceptance runner can attribute every byte range to a host and a
+	// CLOCK_MONOTONIC window. Transport failures report status 0.
+	var receiptStatus int
+	var receiptHeader http.Header
+	if chunkIndex >= 0 {
+		receiptStart := monotonicNowNS()
+		defer func() {
+			end := wroteRequestMono.Load()
+			if end <= 0 {
+				end = monotonicNowNS()
+			}
+			// net/http reports WroteRequest only after the body is fully
+			// written, so a completed write means the whole chunk reached the
+			// transport; an aborted write reports zero because the transport
+			// exposes no partial body count.
+			sent := int64(0)
+			if wroteRequestAt.Load() > 0 {
+				sent = contentLength
+			}
+			start, endExclusive := receiptContentRange(contentRange)
+			emitRangeReceipt(rangeReceipt{
+				op:       "PUT",
+				host:     req.URL.Hostname(),
+				start:    start,
+				end:      endExclusive,
+				status:   receiptStatus,
+				bytes:    sent,
+				cache:    receiptCacheStatus(receiptHeader),
+				pop:      receiptPop(receiptHeader),
+				tStartNS: receiptStart,
+				tEndNS:   end,
+				chunk:    chunkIndex,
+				attempt:  attempt,
+			})
+		}()
+	}
 	httpStarted := time.Now()
 	resp, err := client.Do(req)
 	responseAt := time.Now()
+	if resp != nil {
+		receiptStatus = resp.StatusCode
+		receiptHeader = resp.Header
+	}
 	if d, dbg := responseAt.Sub(httpStarted), u.dbg; dbg != nil {
 		debugRecordDuration(&dbg.httpNanos, &dbg.httpCount, &dbg.httpMaxNanos, d)
 	}
@@ -959,6 +1004,7 @@ func (u *uploader) waitForReadyAttempt(ctx context.Context, publicURL string, ti
 				return false, err
 			}
 			if probe.ready {
+				strictMarkReady()
 				if u.opts.verbose || u.opts.debug {
 					stderrLogf("finalize_ready file=%s polls=%d elapsed=%s", fileID, polls, time.Since(pollStart))
 				}
@@ -977,6 +1023,7 @@ func (u *uploader) waitForReadyAttempt(ctx context.Context, publicURL string, ti
 				return false, err
 			}
 			if probe.ready {
+				strictMarkReady()
 				return true, nil
 			}
 			if probe.failed {

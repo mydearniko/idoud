@@ -46,6 +46,7 @@ func parseFlagsWithAutomaticStdin(args []string, automaticStdin bool) (options, 
 	}
 	progressExplicit := false
 	stdinExplicit := false
+	resumeExplicit := false
 	fs.Visit(func(f *flag.Flag) {
 		if f == nil {
 			return
@@ -61,8 +62,24 @@ func parseFlagsWithAutomaticStdin(args []string, automaticStdin bool) (options, 
 			opts.uploadKeyExplicit = true
 		case "progress", "g":
 			progressExplicit = true
+		case "resume-timeout", "R":
+			resumeExplicit = true
 		}
 	})
+	if opts.downloadOutput == "-" {
+		opts.downloadStdout = true
+		switch {
+		case !opts.download:
+			return opts, "", errors.New("--download-output=- requires --download")
+		case outputRaw != unsetOutputModeValue || jsonOutput:
+			return opts, "", errors.New("--download-output=- cannot be combined with --output or --json")
+		case resumeExplicit:
+			return opts, "", errors.New("--download-output=- cannot be combined with --resume-timeout")
+		}
+	}
+	if opts.downloadStdoutWindow > 0 && !opts.downloadStdout {
+		return opts, "", errors.New("--download-stdout-window requires stdout download mode")
+	}
 	if automaticStdin && !stdinExplicit && !opts.download && !opts.archive && fs.NArg() == 0 {
 		opts.stdin = true
 	}
@@ -181,6 +198,8 @@ func parseFlagsWithAutomaticStdin(args []string, automaticStdin bool) (options, 
 			return options{}, "", fmt.Errorf("invalid --output: %w", parseErr)
 		}
 		opts.outputMode = mode
+	} else if opts.downloadStdout {
+		opts.outputMode = outputModeNone
 	} else {
 		opts.outputMode = outputModeURL
 	}
@@ -361,7 +380,17 @@ func registerFlags(fs *flag.FlagSet, opts *options, chunkSizeRaw, stdinSizeRaw, 
 	}
 	fs.Func("stream-memory", "maximum RAM for stdin/archive chunk buffers (default auto)", setStreamMemory)
 	fs.Func("M", "alias for --stream-memory", setStreamMemory)
-	fs.IntVar(&opts.http2Connections, "http2-connections", 0, "HTTP/2 connection pool for chunk uploads (0 disables)")
+	fs.Func("download-stdout-window", "stdout range buffer bytes (default 512 MiB, max 1536 MiB)", func(raw string) error {
+		value, err := parseByteSize(strings.TrimSpace(raw))
+		if err != nil {
+			return fmt.Errorf("invalid download stdout window: %w", err)
+		}
+		if value < stdoutDownloadWindowMinBytes || value > stdoutDownloadWindowMaxBytes {
+			return errors.New("download stdout window must be between 2 MiB and 1536 MiB")
+		}
+		opts.downloadStdoutWindow = value
+		return nil
+	})
 	fs.IntVar(&opts.http2Connections, "H", 0, "alias for --http2-connections")
 	fs.IntVar(&opts.uploadBodyConcurrency, "upload-body-concurrency", 0, "maximum concurrently written chunk bodies (0 auto-caps large uploads)")
 	fs.IntVar(&opts.uploadBodyConcurrency, "b", 0, "alias for --upload-body-concurrency")
@@ -416,7 +445,7 @@ func registerFlags(fs *flag.FlagSet, opts *options, chunkSizeRaw, stdinSizeRaw, 
 	fs.BoolVar(&opts.download, "download", false, "download a public URL or file id using a download plan")
 	fs.BoolVar(&opts.download, "D", false, "alias for --download")
 	fs.StringVar(&opts.downloadOutput, "download-output", "", "output file path or directory for --download")
-	fs.StringVar(&opts.downloadOutput, "O", "", "alias for --download-output")
+	fs.StringVar(&opts.downloadOutput, "O", "", "alias for --download-output (use - for stdout)")
 	fs.BoolVar(&opts.verbose, "verbose", false, "print retry and finalization logs")
 	fs.BoolVar(&opts.verbose, "v", false, "alias for --verbose")
 	fs.BoolVar(&opts.debug, "debug", false, "enable verbose live upload debug stats")
@@ -498,7 +527,7 @@ TRANSFER
 
 DOWNLOAD
   -D, --download             Download a URL or public file ID
-  -O, --download-output PATH Destination file or directory
+  -O, --download-output PATH Destination file or directory (- writes payload to stdout)
 
 OUTPUT
   -o, --output MODE          Success output: url, json, none
@@ -552,6 +581,8 @@ ADVANCED
                              Maximum total finalization wait
       --finalize-poll-interval TIME
                              Finalization readiness poll interval
+      --download-stdout-window SIZE
+                             Bounded stdout range buffer (default 512 MiB, max 1536 MiB)
   -i, --ips LIST             Pin transfer destinations to comma-separated IPs
   -I, --interface ADDR       Bind outgoing connections to an address/interface
   -4, --no-ipv6              Use IPv4 only

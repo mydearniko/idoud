@@ -1,30 +1,87 @@
 package cli
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mydearniko/idoud/internal/protocol"
 )
 
 type downloader struct {
-	opts        options
-	client      *http.Client
-	ui          *transferUI
-	routeInit   sync.Once
-	routes      *routeCircuitSet
-	routeLimits *routeLimiterSet
+	opts           options
+	client         *http.Client
+	ui             *transferUI
+	routeInit      sync.Once
+	routes         *routeCircuitSet
+	downloadRoutes *downloadRouteMonitor
+	phaseStats     *downloadPhaseStats
+}
+
+// downloadPhaseStats holds bounded, additive phase totals for one top-level
+// download call. Every counter is an aggregate (not a per-range trace), so a
+// resumed download over many ranges produces exactly one bounded summary
+// line. The atomic fields are written by range workers and read once at the
+// end; the plain fields are set by the single planning goroutine.
+type downloadPhaseStats struct {
+	plan       time.Duration
+	probe      time.Duration
+	transfer   atomic.Int64 // ns across range attempts
+	queue      atomic.Int64 // ns waiting for route slots
+	checkpoint atomic.Int64 // ns writing resume checkpoints
+	masterGET  atomic.Int64
+	sync       time.Duration
+	publish    time.Duration
+}
+
+func downloadPhaseNanos(c *atomic.Int64) time.Duration {
+	return time.Duration(c.Load())
+}
+
+func (s *downloadPhaseStats) addQueue(d time.Duration) {
+	if s != nil && d > 0 {
+		s.queue.Add(int64(d))
+	}
+}
+
+func (s *downloadPhaseStats) addTransfer(d time.Duration) {
+	if s != nil && d > 0 {
+		s.transfer.Add(int64(d))
+	}
+}
+
+func (s *downloadPhaseStats) addCheckpoint(d time.Duration) {
+	if s != nil && d > 0 {
+		s.checkpoint.Add(int64(d))
+	}
+}
+
+// log emits one bounded summary line. It is the only place download phase
+// totals are written to stderr, and it is a no-op unless verbose is set.
+func (s *downloadPhaseStats) log(opts options) {
+	if s == nil || !opts.verbose {
+		return
+	}
+	stderrLogf("download phase=summary plan=%s probe=%s transfer=%s queue=%s checkpoint=%s sync=%s publish=%s master_get=%d",
+		s.plan, s.probe, downloadPhaseNanos(&s.transfer), downloadPhaseNanos(&s.queue),
+		downloadPhaseNanos(&s.checkpoint), s.sync, s.publish, s.masterGET.Load())
 }
 
 func (d *downloader) ensureRouteState() {
@@ -35,10 +92,180 @@ func (d *downloader) ensureRouteState() {
 		if d.routes == nil {
 			d.routes = newRouteCircuitSet()
 		}
-		if d.routeLimits == nil {
-			d.routeLimits = newRouteLimiterSet()
+		if d.downloadRoutes == nil {
+			d.downloadRoutes = newDownloadRouteMonitor()
 		}
 	})
+}
+
+// downloadRouteLoad is the download client's own view of a mirror origin. The
+// monitor enforces the origin's advertised maxParallel atomically and feeds
+// observed throughput back into the next choice. Aliases of exactly the same
+// origin share one conservative positive cap.
+type downloadRouteLoad struct {
+	inFlight    int
+	cap         int
+	bytesPerSec float64
+	latency     time.Duration
+	updates     int
+}
+
+type downloadRouteMonitor struct {
+	mu      sync.Mutex
+	loads   map[string]*downloadRouteLoad
+	changed chan struct{}
+}
+
+func newDownloadRouteMonitor() *downloadRouteMonitor {
+	return &downloadRouteMonitor{loads: make(map[string]*downloadRouteLoad), changed: make(chan struct{})}
+}
+
+func (m *downloadRouteMonitor) slotChanges() <-chan struct{} {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.changed
+}
+
+func (m *downloadRouteMonitor) signalChange() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.signalChangeLocked()
+}
+
+func (m *downloadRouteMonitor) signalChangeLocked() {
+	close(m.changed)
+	m.changed = make(chan struct{})
+}
+
+func (m *downloadRouteMonitor) load(origin string) downloadRouteLoad {
+	if m == nil {
+		return downloadRouteLoad{}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if state := m.loads[origin]; state != nil {
+		return *state
+	}
+	return downloadRouteLoad{}
+}
+
+func (m *downloadRouteMonitor) canStart(origin string, maxParallel int) bool {
+	if m == nil {
+		return true
+	}
+	state := m.load(origin)
+	limit := maxParallel
+	if state.cap > 0 && (limit < 1 || state.cap < limit) {
+		limit = state.cap
+	}
+	if limit < 1 {
+		return true
+	}
+	return state.inFlight < limit
+}
+
+// setOriginCap records an origin's advertised parallel limit before workers
+// start. Aliases of exactly the same origin contribute their most
+// conservative positive cap, so duplicate URLs never multiply the budget.
+func (m *downloadRouteMonitor) setOriginCap(origin string, maxParallel int) {
+	if m == nil || origin == "" || maxParallel < 1 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	state := m.loads[origin]
+	if state == nil {
+		state = &downloadRouteLoad{}
+		m.loads[origin] = state
+	}
+	if state.cap < 1 || maxParallel < state.cap {
+		state.cap = maxParallel
+	}
+}
+
+// tryBegin atomically reserves a slot on the origin. It returns false when
+// the route is already at its advertised parallel limit, so a contending
+// worker can reselect a free peer instead of quietly joining a saturated
+// primary's queue. Aliases of one origin share the most conservative cap
+// declared by the plan, so duplicate URLs cannot multiply the budget.
+func (m *downloadRouteMonitor) tryBegin(origin string, maxParallel int) bool {
+	if m == nil {
+		return true
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	state := m.loads[origin]
+	if state == nil {
+		state = &downloadRouteLoad{}
+		m.loads[origin] = state
+	}
+	limit := maxParallel
+	if state.cap > 0 && (limit < 1 || state.cap < limit) {
+		limit = state.cap
+	}
+	if limit > 0 && state.inFlight >= limit {
+		return false
+	}
+	if maxParallel > 0 && (state.cap < 1 || maxParallel < state.cap) {
+		state.cap = maxParallel
+	}
+	state.inFlight++
+	return true
+}
+
+func (m *downloadRouteMonitor) end(origin string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	if state := m.loads[origin]; state != nil && state.inFlight > 0 {
+		state.inFlight--
+		m.signalChangeLocked()
+	}
+	m.mu.Unlock()
+}
+
+func (m *downloadRouteMonitor) record(origin string, bytes int64, elapsed time.Duration, success bool) {
+	if m == nil || bytes <= 0 || elapsed <= 0 {
+		return
+	}
+	speed := float64(bytes) / elapsed.Seconds()
+	m.mu.Lock()
+	state := m.loads[origin]
+	if state == nil {
+		state = &downloadRouteLoad{}
+		m.loads[origin] = state
+	}
+	state.updates++
+	weight := 0.25
+	if state.updates == 1 {
+		weight = 1
+	}
+	if success {
+		state.bytesPerSec += (speed - state.bytesPerSec) * weight
+		if state.updates == 1 {
+			state.latency = elapsed
+		} else {
+			state.latency += time.Duration(float64(elapsed-state.latency) * weight)
+		}
+	} else {
+		// A failed range is a strong signal that this route's recent speed
+		// estimate was optimistic; let a same-tier peer win the next choice.
+		state.bytesPerSec *= 0.5
+	}
+	m.mu.Unlock()
+}
+
+// score combines observed throughput with current load. An unmeasured route
+// gets a neutral estimate so it can be tried, but a route with a proven slow
+// history loses to a faster peer until its own estimate improves.
+func (m *downloadRouteMonitor) score(origin string, maxParallel int) float64 {
+	state := m.load(origin)
+	speed := state.bytesPerSec
+	if speed <= 0 {
+		speed = float64(64 << 10)
+	}
+	return speed / (1 + float64(state.inFlight))
 }
 
 type downloadRef struct {
@@ -48,18 +275,20 @@ type downloadRef struct {
 	planURL string
 }
 
-type fileRangeWriter struct {
-	file    *os.File
+type downloadRangeWriter struct {
+	out     io.WriterAt
 	offset  int64
 	onWrite func(int)
+	digest  io.Writer
 }
 
 type downloadResumeState struct {
-	Version   int             `json:"version"`
-	FileID    string          `json:"fileID"`
-	Size      int64           `json:"size"`
-	ETag      string          `json:"etag,omitempty"`
-	Completed map[string]bool `json:"completed"`
+	Version   int               `json:"version"`
+	FileID    string            `json:"fileID"`
+	Size      int64             `json:"size"`
+	ETag      string            `json:"etag,omitempty"`
+	Completed map[string]bool   `json:"completed"`
+	Digests   map[string]string `json:"digests,omitempty"`
 }
 
 type downloadStatusError struct {
@@ -106,14 +335,19 @@ func permanentDownloadError(err error) bool {
 	return true
 }
 
-func (w *fileRangeWriter) Write(p []byte) (int, error) {
+func (w *downloadRangeWriter) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	n, err := w.file.WriteAt(p, w.offset)
+	n, err := w.out.WriteAt(p, w.offset)
 	w.offset += int64(n)
-	if n > 0 && w.onWrite != nil {
-		w.onWrite(n)
+	if n > 0 {
+		if w.digest != nil {
+			_, _ = w.digest.Write(p[:n])
+		}
+		if w.onWrite != nil {
+			w.onWrite(n)
+		}
 	}
 	return n, err
 }
@@ -141,16 +375,27 @@ func (d *downloader) download(ctx context.Context, raw string) (output string, r
 	startedAt := time.Now()
 	var outputPath string
 	var lastErr error
+	stats := &downloadPhaseStats{}
+	defer stats.log(d.opts)
 	for {
 		if d.ui != nil {
 			d.ui.setPhase(transferPhasePlanning)
 		}
+		planStarted := time.Now()
 		plan, planErr := d.fetchDownloadPlan(ctx, ref)
 		if planErr == nil {
 			planErr = validateDownloadPlan(plan)
 		}
-		if planErr == nil {
-			d.configureDownloadProgress(plan)
+		if d.opts.downloadStdout {
+			stats.plan += time.Since(planStarted)
+			if planErr != nil {
+				return "", planErr
+			}
+			d.phaseStats = stats
+			if d.ui != nil {
+				d.ui.setDestination("stdout")
+			}
+			return "", d.downloadPlanToStdout(ctx, plan, os.Stdout)
 		}
 		if planErr == nil && outputPath == "" {
 			outputPath, planErr = resolveDownloadOutputPath(d.opts.downloadOutput, plan.FileName, ref.fileID)
@@ -158,8 +403,11 @@ func (d *downloader) download(ctx context.Context, raw string) (output string, r
 				d.ui.setDestination(outputPath)
 			}
 		}
+		stats.plan += time.Since(planStarted)
 		if planErr == nil {
+			d.phaseStats = stats
 			if downloadErr := d.downloadPlanToFile(ctx, plan, outputPath); downloadErr == nil {
+				strictMarkIntact()
 				return outputPath, nil
 			} else {
 				planErr = downloadErr
@@ -217,15 +465,29 @@ func (d *downloader) fetchDownloadPlan(ctx context.Context, ref downloadRef) (pr
 		return protocol.DownloadPlan{}, fmt.Errorf("download plan failed: %w", err)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
+	body, readErr := readDownloadPlanBody(resp.Body)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return protocol.DownloadPlan{}, &downloadStatusError{status: resp.StatusCode}
+	}
+	if readErr != nil {
+		return protocol.DownloadPlan{}, fmt.Errorf("read download plan: %w", readErr)
 	}
 	var plan protocol.DownloadPlan
 	if err := json.Unmarshal(body, &plan); err != nil {
 		return protocol.DownloadPlan{}, fmt.Errorf("decode download plan: %w", err)
 	}
 	return plan, nil
+}
+
+func readDownloadPlanBody(body io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(body, maxPlanBodyBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxPlanBodyBytes {
+		return nil, fmt.Errorf("download plan body exceeds %d bytes", maxPlanBodyBytes)
+	}
+	return data, nil
 }
 
 func validateDownloadPlan(plan protocol.DownloadPlan) error {
@@ -257,26 +519,74 @@ func validateDownloadPlan(plan protocol.DownloadPlan) error {
 			return fmt.Errorf("download plan range %d exceeds file size", r.Index)
 		}
 	}
-	return nil
+	return validateDownloadRanges(plan)
 }
 
 func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.DownloadPlan, outputPath string) error {
-	if plan.Size > 0 {
-		if d.ui != nil {
-			d.ui.setPhase(transferPhaseConnecting)
-		}
-		d.prepareDownloadRoutes(ctx, plan)
-	}
 	partPath := outputPath + ".idoud.part"
 	statePath := partPath + ".json"
 	state := loadDownloadResumeState(statePath)
 	canResume := state.Version == 1 && state.FileID == plan.FileID && state.Size == plan.Size && (state.ETag == "" || plan.ETag == "" || state.ETag == plan.ETag)
+	// A checkpoint is only valid if the sparse part file still covers the
+	// whole planned size. Truncate extends with zeros, so resuming over a
+	// missing or shortened part would silently publish zero-filled ranges.
+	if canResume {
+		if info, statErr := os.Stat(partPath); statErr != nil || info.Size() < plan.Size {
+			canResume = false
+		}
+	}
+	// A completed range key is only trusted when the checkpoint carries a
+	// digest that still matches the bytes in the part file. Checkpoints
+	// written before digests existed, and ranges whose bytes changed after
+	// the checkpoint was written, are treated as unfinished and refetched.
+	if canResume {
+		if err := verifyDownloadCheckpoint(partPath, plan, &state); err != nil {
+			canResume = false
+		}
+	}
 	if !canResume {
 		state = downloadResumeState{Version: 1, FileID: plan.FileID, Size: plan.Size, ETag: plan.ETag, Completed: make(map[string]bool)}
-		_ = os.Remove(partPath)
 	}
 	if state.Completed == nil {
 		state.Completed = make(map[string]bool)
+	}
+	pendingRanges := make([]protocol.DownloadRange, 0, len(plan.Ranges))
+	completedBytes := int64(0)
+	completedRanges := int64(0)
+	for _, r := range plan.Ranges {
+		if !state.Completed[downloadRangeKey(r)] {
+			pendingRanges = append(pendingRanges, r)
+		} else {
+			completedBytes += r.Size
+			completedRanges++
+		}
+	}
+	// Report the workers this attempt will actually start. On resume the
+	// pending set can be smaller than the plan, so configuring from
+	// plan.Ranges would overstate concurrency.
+	d.configureDownloadProgress(plan, pendingRanges)
+	if canResume && len(plan.Ranges) > 0 && len(pendingRanges) == 0 {
+		// A fully resumed download has no route work to do. Skip the shared
+		// health probe and leave the existing checkpoint untouched; every
+		// completed range digest was verified against the part file above,
+		// so publication below still checks the exact planned size.
+		return d.finishResumedDownload(ctx, plan, outputPath, partPath, statePath)
+	}
+	probeCtx, cancelProbes := context.WithCancel(ctx)
+	defer cancelProbes()
+	var probeState *downloadRouteProbeState
+	if len(pendingRanges) > 0 {
+		if d.ui != nil {
+			d.ui.setPhase(transferPhaseConnecting)
+		}
+		probeState = d.launchDownloadRouteProbes(probeCtx, plan, pendingRanges)
+		// Local setup (part file, checkpoint, progress baseline) does not
+		// depend on health results. Doing it while probes are in flight keeps
+		// a slow probe from stalling work that is purely local. If setup
+		// fails, cancelProbes releases the in-flight probes on return.
+	}
+	if !canResume {
+		_ = os.Remove(partPath)
 	}
 	out, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY, 0o666)
 	if err != nil {
@@ -308,18 +618,21 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 		_ = os.Remove(statePath)
 		return nil
 	}
+	checkpointStarted := time.Now()
 	if err := saveDownloadResumeState(statePath, state); err != nil {
 		return fmt.Errorf("save download checkpoint: %w", err)
 	}
-	pendingRanges := make([]protocol.DownloadRange, 0, len(plan.Ranges))
-	completedBytes := int64(0)
-	completedRanges := int64(0)
-	for _, r := range plan.Ranges {
-		if !state.Completed[downloadRangeKey(r)] {
-			pendingRanges = append(pendingRanges, r)
-		} else {
-			completedBytes += r.Size
-			completedRanges++
+	d.phaseStats.addCheckpoint(time.Since(checkpointStarted))
+	// Join only after local setup completes. Workers need probe results
+	// before issuing any payload GET, but nothing above this point should
+	// wait on network health. The join retains the original launch-time
+	// grace/deadline so setup time cannot extend fallback behavior.
+	var probes map[string]chan struct{}
+	if len(pendingRanges) > 0 {
+		probeWaitStarted := time.Now()
+		probes = probeState.join(ctx, plan)
+		if d.phaseStats != nil {
+			d.phaseStats.probe += time.Since(probeWaitStarted)
 		}
 	}
 	if d.ui != nil {
@@ -327,13 +640,7 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 		d.ui.setPhase(transferPhaseTransferring)
 	}
 
-	workers := d.opts.parallel
-	if workers < 1 {
-		workers = 1
-	}
-	if workers > len(plan.Ranges) {
-		workers = len(plan.Ranges)
-	}
+	workers := d.downloadWorkerCount(plan, pendingRanges)
 	jobs := make(chan protocol.DownloadRange)
 	errCh := make(chan error, 1)
 	ctx, cancel := context.WithCancel(ctx)
@@ -346,7 +653,8 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 		go func() {
 			defer wg.Done()
 			for r := range jobs {
-				if err := d.downloadRangeWithRetry(ctx, out, plan, r); err != nil {
+				digest, err := d.downloadRangeWithRetry(ctx, out, plan, r, probes)
+				if err != nil {
 					select {
 					case errCh <- err:
 						cancel()
@@ -356,7 +664,13 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 				}
 				stateMu.Lock()
 				state.Completed[downloadRangeKey(r)] = true
+				if state.Digests == nil {
+					state.Digests = make(map[string]string)
+				}
+				state.Digests[downloadRangeKey(r)] = digest
+				checkpointStarted := time.Now()
 				saveErr := saveDownloadResumeState(statePath, state)
+				d.phaseStats.addCheckpoint(time.Since(checkpointStarted))
 				stateMu.Unlock()
 				if saveErr != nil {
 					select {
@@ -392,22 +706,126 @@ sendJobs:
 	if d.ui != nil {
 		d.ui.setPhase(transferPhaseSaving)
 	}
-	if err := out.Sync(); err != nil {
-		return fmt.Errorf("sync output: %w", err)
-	}
-	if err := out.Close(); err != nil {
-		return fmt.Errorf("close output: %w", err)
-	}
-	closed = true
-	if err := replaceFilePath(partPath, outputPath); err != nil {
-		return fmt.Errorf("finish output: %w", err)
-	}
-	_ = os.Remove(statePath)
-	return nil
+	closed, publishErr := d.publishDownloadPart(out, partPath, outputPath, statePath)
+	return publishErr
 }
 
 func downloadRangeKey(r protocol.DownloadRange) string {
 	return fmt.Sprintf("%d-%d", r.Offset, r.End)
+}
+
+// verifyDownloadCheckpoint removes completed range claims that the part file
+// no longer proves. A missing digest is an old-format checkpoint and is
+// treated exactly like a mismatch: the range is refetched. An error opening
+// the part file is returned so the caller can abandon resume entirely; a
+// read error inside one range counts as a mismatch and refetches that range.
+func verifyDownloadCheckpoint(partPath string, plan protocol.DownloadPlan, state *downloadResumeState) error {
+	if state == nil || len(state.Completed) == 0 {
+		return nil
+	}
+	file, err := os.Open(partPath)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	buf := make([]byte, 128<<10)
+	for _, r := range plan.Ranges {
+		key := downloadRangeKey(r)
+		if !state.Completed[key] {
+			continue
+		}
+		if !downloadRangeDigestMatches(file, r, state.Digests[key], buf) {
+			delete(state.Completed, key)
+			delete(state.Digests, key)
+		}
+	}
+	return nil
+}
+
+// downloadRangeDigestMatches hashes only the range's bytes from the opened
+// part file. It runs on resume only; the clean path computes the same digest
+// inline while the range is written.
+func downloadRangeDigestMatches(file *os.File, r protocol.DownloadRange, want string, buf []byte) bool {
+	if want == "" {
+		return false
+	}
+	hasher := sha256.New()
+	if _, err := io.CopyBuffer(hasher, io.NewSectionReader(file, r.Offset, r.Size), buf); err != nil {
+		return false
+	}
+	return strings.EqualFold(hex.EncodeToString(hasher.Sum(nil)), want)
+}
+
+// finishResumedDownload publishes a part file whose checkpoint covers every
+// planned range. It deliberately avoids health probing, route configuration,
+// worker startup, and any checkpoint rewrite: every completed range digest was
+// verified against the part file, and the planned range set was checked before
+// this helper was called. The part file size is re-checked from the opened
+// handle to close the stat/open race; a short or missing part is rejected
+// rather than published with zero-filled holes. A longer part is truncated to
+// the exact planned size, matching the ordinary resume path. The file is still
+// fsynced and atomically renamed, so resume integrity and output routing are
+// the same as a freshly transferred download.
+func (d *downloader) finishResumedDownload(ctx context.Context, plan protocol.DownloadPlan, outputPath, partPath, statePath string) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if d.ui != nil {
+		d.ui.setBaseline(plan.Size, int64(len(plan.Ranges)))
+		d.ui.setPhase(transferPhaseSaving)
+	}
+	out, err := os.OpenFile(partPath, os.O_WRONLY, 0o666)
+	if err != nil {
+		return fmt.Errorf("open output: %w", err)
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = out.Close()
+		}
+	}()
+	info, err := out.Stat()
+	if err != nil {
+		return fmt.Errorf("stat output: %w", err)
+	}
+	if info.Size() < plan.Size {
+		return fmt.Errorf("download checkpoint part file is %d bytes, want at least %d", info.Size(), plan.Size)
+	}
+	if info.Size() > plan.Size {
+		if err := out.Truncate(plan.Size); err != nil {
+			return fmt.Errorf("size output: %w", err)
+		}
+	}
+	closed, publishErr := d.publishDownloadPart(out, partPath, outputPath, statePath)
+	return publishErr
+}
+
+// publishDownloadPart syncs a fully written part file, closes it, atomically
+// renames it into place, and drops the resume checkpoint. It reports whether
+// the handle was closed so a caller's deferred close guard stays accurate when
+// an earlier step fails.
+func (d *downloader) publishDownloadPart(out *os.File, partPath, outputPath, statePath string) (bool, error) {
+	syncStarted := time.Now()
+	if err := out.Sync(); err != nil {
+		return false, fmt.Errorf("sync output: %w", err)
+	}
+	if d.phaseStats != nil {
+		d.phaseStats.sync += time.Since(syncStarted)
+	}
+	if err := out.Close(); err != nil {
+		return false, fmt.Errorf("close output: %w", err)
+	}
+	publishStarted := time.Now()
+	if err := replaceFilePath(partPath, outputPath); err != nil {
+		return true, fmt.Errorf("finish output: %w", err)
+	}
+	_ = os.Remove(statePath)
+	if d.phaseStats != nil {
+		d.phaseStats.publish += time.Since(publishStarted)
+	}
+	return true, nil
 }
 
 func loadDownloadResumeState(path string) downloadResumeState {
@@ -424,6 +842,12 @@ func saveDownloadResumeState(path string, state downloadResumeState) error {
 	if err != nil {
 		return err
 	}
+	// A resume that verified every completed range must not rewrite the
+	// checkpoint it just read. Map encoding is deterministic, so an equal
+	// byte image is proof that nothing changed.
+	if existing, readErr := os.ReadFile(path); readErr == nil && bytes.Equal(existing, data) {
+		return nil
+	}
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
@@ -431,7 +855,7 @@ func saveDownloadResumeState(path string, state downloadResumeState) error {
 	return replaceFilePath(tmp, path)
 }
 
-func (d *downloader) downloadRangeWithRetry(ctx context.Context, out *os.File, plan protocol.DownloadPlan, r protocol.DownloadRange) error {
+func (d *downloader) downloadRangeWithRetry(ctx context.Context, out io.WriterAt, plan protocol.DownloadPlan, r protocol.DownloadRange, probes map[string]chan struct{}) (string, error) {
 	d.ensureRouteState()
 	if d.ui != nil {
 		d.ui.chunkStarted()
@@ -442,41 +866,82 @@ func (d *downloader) downloadRangeWithRetry(ctx context.Context, out *os.File, p
 			d.ui.chunkFinished(success)
 		}
 	}()
-	mirrorIndexes := orderedDownloadMirrorIndexes(plan, r)
+	mirrorIndexes := eligibleDownloadMirrors(plan, r)
 	var lastErr error
 	for attempt := 0; attempt <= d.opts.retries; attempt++ {
-		candidates := make([]int, 0, len(mirrorIndexes))
-		for _, mirrorIndex := range mirrorIndexes {
-			if mirrorIndex < 0 || mirrorIndex >= len(plan.Mirrors) {
-				continue
+		tried := make(map[int]struct{}, len(mirrorIndexes))
+		first := true
+		for {
+			if err := ctx.Err(); err != nil {
+				return "", err
 			}
-			mirror := plan.Mirrors[mirrorIndex]
-			if d.routes != nil && !d.routes.available(mirror.URL, time.Now()) {
-				continue
+			changed := d.downloadRoutes.slotChanges()
+			// Sample pending probes before route eligibility. A completed probe
+			// publishes its circuit result before closing its channel.
+			pending := pendingDownloadMirrorProbe(plan, mirrorIndexes, tried, probes)
+			candidates := d.downloadCandidatesForAttempt(ctx, plan, r, mirrorIndexes, tried)
+			if pending && (len(candidates) == 0 || !d.routes.available(plan.Mirrors[candidates[0]].URL, time.Now()) ||
+				downloadMirrorTierOf(plan.Mirrors[candidates[0]], candidates[0], plan).kind == downloadTierMaster) {
+				// A startup grace timeout is not evidence that the nodes are
+				// down. Wait for the existing bounded probes, not a master GET.
+				candidates = nil
+			} else {
+				pending = false
 			}
-			candidates = append(candidates, mirrorIndex)
-		}
-		// If every route is in a cooldown, still permit one recovery attempt.
-		// This matters for a single-origin plan and for a node that returned before
-		// its conservative circuit timeout expired.
-		if len(candidates) == 0 && len(mirrorIndexes) > 0 {
-			candidates = append(candidates, mirrorIndexes[0])
-		}
-		for _, mirrorIndex := range candidates {
-			if mirrorIndex < 0 || mirrorIndex >= len(plan.Mirrors) {
-				continue
+			next := -1
+			for _, idx := range candidates {
+				candidate := plan.Mirrors[idx]
+				// Reserve the origin's advertised parallel slot atomically. A
+				// saturated origin is skipped so a free same-tier peer can
+				// serve instead; no candidate is marked tried unless admitted.
+				if !d.downloadRoutes.tryBegin(routeOriginKey(candidate.URL), candidate.MaxParallel) {
+					continue
+				}
+				next = idx
+				break
 			}
-			mirror := plan.Mirrors[mirrorIndex]
-			release, err := d.routeLimits.acquire(ctx, mirror.URL)
-			if err != nil {
-				return err
+			if next < 0 {
+				if len(candidates) == 0 && !pending {
+					break
+				}
+				waitStarted := time.Now()
+				select {
+				case <-changed:
+					d.phaseStats.addQueue(time.Since(waitStarted))
+					continue
+				case <-time.After(250 * time.Millisecond):
+					// Re-check periodically as well: a slot release or probe
+					// completion can race the channel capture, and a missed
+					// signal must not park the range forever.
+					d.phaseStats.addQueue(time.Since(waitStarted))
+					continue
+				case <-ctx.Done():
+					d.phaseStats.addQueue(time.Since(waitStarted))
+					return "", ctx.Err()
+				}
 			}
-			err = d.downloadRangeOnce(ctx, out, mirror, r)
-			release()
+			mirror := plan.Mirrors[next]
+			origin := routeOriginKey(mirror.URL)
+			tried[next] = struct{}{}
+			if !first {
+				if d.ui != nil {
+					d.ui.retried()
+				}
+			}
+			first = false
+			started := time.Now()
+			if d.phaseStats != nil && downloadIsMasterFallback(mirror.URL) {
+				d.phaseStats.masterGET.Add(1)
+			}
+			digest, err := d.downloadRangeOnce(ctx, out, mirror, r, plan.Size, attempt)
+			attemptElapsed := time.Since(started)
+			d.phaseStats.addTransfer(attemptElapsed)
+			d.downloadRoutes.record(origin, r.Size, attemptElapsed, err == nil)
 			if err == nil {
 				d.routes.success(mirror.URL)
+				d.downloadRoutes.end(origin)
 				success = true
-				return nil
+				return digest, nil
 			}
 			lastErr = err
 			status := 0
@@ -485,53 +950,109 @@ func (d *downloader) downloadRangeWithRetry(ctx context.Context, out *os.File, p
 				status = statusErr.status
 			}
 			d.routes.failure(mirror.URL, status, err)
+			d.downloadRoutes.end(origin)
+			// A permanent file-level error (401/403/404) will not improve by
+			// repeating other mirrors in the same attempt. Preserve failover
+			// for the first round, then stop retrying the whole set.
+			if permanentDownloadError(err) && len(tried) >= len(mirrorIndexes) {
+				return "", fmt.Errorf("range %d failed: %w", r.Index, err)
+			}
 		}
 		if attempt >= d.opts.retries {
 			break
-		}
-		if d.ui != nil {
-			d.ui.retried()
 		}
 		delay := retryBackoff(attempt + 1)
 		if d.opts.verbose {
 			stderrLogf("download range retry index=%d attempt=%d/%d delay=%s err=%v", r.Index, attempt+1, d.opts.retries, delay, lastErr)
 		}
+		backoffStarted := time.Now()
 		if err := sleepContext(ctx, delay); err != nil {
-			return err
+			d.phaseStats.addQueue(time.Since(backoffStarted))
+			return "", err
 		}
+		d.phaseStats.addQueue(time.Since(backoffStarted))
 	}
 	if lastErr == nil {
 		lastErr = errors.New("no usable download mirror")
 	}
-	return fmt.Errorf("range %d failed: %w", r.Index, lastErr)
+	return "", fmt.Errorf("range %d failed: %w", r.Index, lastErr)
 }
 
-func (d *downloader) prepareDownloadRoutes(ctx context.Context, plan protocol.DownloadPlan) {
+// downloadRouteProbeState holds the immutable result of selecting which
+// origins to probe. Launching is deliberately separate from joining: local
+// part/checkpoint setup must not sit behind a slow health probe.
+type downloadRouteProbeState struct {
+	downloader *downloader
+	eligible   []int
+	results    chan string
+	probes     map[string]chan struct{}
+	pending    int
+	started    time.Time
+}
+
+func (d *downloader) launchDownloadRouteProbes(ctx context.Context, plan protocol.DownloadPlan, pending []protocol.DownloadRange) *downloadRouteProbeState {
 	if d == nil {
-		return
+		return nil
 	}
 	d.ensureRouteState()
-	targets := make([]uploadRouteTarget, 0, len(plan.Mirrors))
-	seen := make(map[string]struct{}, len(plan.Mirrors))
-	for _, mirror := range plan.Mirrors {
-		targets = append(targets, uploadRouteTarget{rawURL: mirror.URL, maxParallel: mirror.MaxParallel})
-		key := routeOriginKey(mirror.URL)
-		if key != "" {
-			seen[key] = struct{}{}
+	// Probe only origins that can serve at least one unfinished range. Keep
+	// original plan indexes so legacy tier classification and authorization
+	// remain identical to those used by the range workers.
+	eligible := make([]int, 0, len(plan.Mirrors))
+	used := make([]bool, len(plan.Mirrors))
+	var indexes []int
+	for _, r := range pending {
+		indexes = appendEligibleDownloadMirrors(indexes[:0], plan, r)
+		for _, i := range indexes {
+			if !used[i] {
+				used[i] = true
+				eligible = append(eligible, i)
+			}
+		}
+		if len(eligible) == len(plan.Mirrors) {
+			break
 		}
 	}
-	d.routeLimits.configure(targets)
+	origins := make([]string, 0, len(eligible))
+	seen := make(map[string]struct{}, len(eligible))
+	for _, i := range eligible {
+		mirror := plan.Mirrors[i]
+		key := routeOriginKey(mirror.URL)
+		if key == "" {
+			continue
+		}
+		d.downloadRoutes.setOriginCap(key, mirror.MaxParallel)
+		if _, duplicate := seen[key]; duplicate {
+			continue
+		}
+		seen[key] = struct{}{}
+		origins = append(origins, key)
+	}
 	// A single-origin plan has nowhere to fail over and probing would only add
 	// latency. Multi-origin plans are probed once so all range workers share the
 	// result instead of rediscovering the same outage independently.
-	if len(seen) < 2 || d.client == nil {
-		return
+	if len(origins) < 2 || d.client == nil {
+		return nil
 	}
-	var wg sync.WaitGroup
-	for origin := range seen {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	state := &downloadRouteProbeState{
+		downloader: d,
+		eligible:   eligible,
+		results:    make(chan string, len(origins)),
+		probes:     make(map[string]chan struct{}, len(origins)),
+		pending:    len(origins),
+		started:    time.Now(),
+	}
+	probeDeadline := state.started.Add(routeProbeTimeout)
+	for _, origin := range origins {
+		pending := d.routes.probing(origin, probeDeadline)
+		done := make(chan struct{})
+		state.probes[origin] = done
+		go func(origin string, done chan struct{}) {
+			defer func() {
+				close(done)
+				d.downloadRoutes.signalChange()
+				state.results <- origin
+			}()
 			health, err := url.Parse(origin + "/v1/health")
 			if err != nil {
 				d.routes.failure(origin, http.StatusServiceUnavailable, err)
@@ -555,71 +1076,432 @@ func (d *downloader) prepareDownloadRoutes(ctx context.Context, plan protocol.Do
 				d.routes.failure(origin, http.StatusServiceUnavailable, &downloadStatusError{status: resp.StatusCode, prefix: "health probe returned"})
 				return
 			}
-			d.routes.success(origin)
-		}()
+			d.routes.probeSuccess(origin, pending)
+		}(origin, done)
 	}
-	wg.Wait()
+	return state
 }
 
-func (d *downloader) downloadRangeOnce(ctx context.Context, out *os.File, mirror protocol.DownloadMirror, r protocol.DownloadRange) error {
+func (s *downloadRouteProbeState) join(ctx context.Context, plan protocol.DownloadPlan) map[string]chan struct{} {
+	if s == nil {
+		return nil
+	}
+	grace := time.NewTimer(time.Until(s.started.Add(routeProbeJoinGrace)))
+	defer grace.Stop()
+	deadline := time.NewTimer(time.Until(s.started.Add(routeProbeTimeout)))
+	defer deadline.Stop()
+	d := s.downloader
+	eligible := s.eligible
+	results := s.results
+	probes := s.probes
+	bestTier := downloadPreferredTier(plan, eligible)
+	remaining := s.pending
+	for remaining > 0 {
+		select {
+		case <-results:
+			remaining--
+			if tierHealthy(d.routes, plan, eligible, bestTier, time.Now()) {
+				return probes
+			}
+		case <-grace.C:
+			// Local setup can outlast the grace period. Check the circuits
+			// directly: a probe publishes health before notifying this join.
+			now := time.Now()
+			for _, i := range eligible {
+				if d.routes.available(plan.Mirrors[i].URL, now) {
+					return probes
+				}
+			}
+		case <-deadline.C:
+			return probes
+		case <-ctx.Done():
+			return probes
+		}
+	}
+	return probes
+}
+
+func pendingDownloadMirrorProbe(plan protocol.DownloadPlan, indexes []int, tried map[int]struct{}, probes map[string]chan struct{}) bool {
+	if len(probes) == 0 {
+		return false
+	}
+	for _, idx := range indexes {
+		mirror := plan.Mirrors[idx]
+		if _, done := tried[idx]; done || downloadMirrorTierOf(mirror, idx, plan).kind == downloadTierMaster {
+			continue
+		}
+		if done := probes[routeOriginKey(mirror.URL)]; done != nil {
+			select {
+			case <-done:
+			default:
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// downloadPreferredTier returns the best tier authorized by unfinished ranges.
+func downloadPreferredTier(plan protocol.DownloadPlan, eligible []int) downloadMirrorTier {
+	best := downloadMirrorTier{kind: downloadTierMaster, priority: len(plan.Mirrors)}
+	for _, i := range eligible {
+		if tier := downloadMirrorTierOf(plan.Mirrors[i], i, plan); downloadMirrorTierRank(tier, best) < 0 {
+			best = tier
+		}
+	}
+	return best
+}
+
+func tierHealthy(routes *routeCircuitSet, plan protocol.DownloadPlan, eligible []int, tier downloadMirrorTier, now time.Time) bool {
+	for _, i := range eligible {
+		mirror := plan.Mirrors[i]
+		if downloadMirrorTierRank(downloadMirrorTierOf(mirror, i, plan), tier) == 0 &&
+			routes != nil && routes.available(mirror.URL, now) {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *downloader) downloadRangeOnce(ctx context.Context, out io.WriterAt, mirror protocol.DownloadMirror, r protocol.DownloadRange, planSize int64, attempt int) (string, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, d.opts.requestTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, mirror.URL, nil)
 	if err != nil {
-		return err
+		return "", err
 	}
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", r.Offset, r.End))
+	if d.opts.downloadStdout {
+		req.Header.Set("Accept-Encoding", "identity")
+	}
 	if d.opts.password != "" {
 		req.Header.Set(headerDownloadPassword, d.opts.password)
 	}
+	receiptStart := monotonicNowNS()
+	// One receipt per completed range GET attempt, success or failure, carrying
+	// the status and bytes actually read off the wire.
+	receipt := func(status int, bytes int64, cache, pop string) {
+		emitRangeReceipt(rangeReceipt{
+			op:       "GET",
+			host:     req.URL.Hostname(),
+			start:    r.Offset,
+			end:      r.End + 1,
+			status:   status,
+			bytes:    bytes,
+			cache:    cache,
+			pop:      pop,
+			tStartNS: receiptStart,
+			tEndNS:   monotonicNowNS(),
+			chunk:    int64(r.Index),
+			attempt:  attempt,
+		})
+	}
 	resp, err := d.client.Do(req)
 	if err != nil {
-		return err
+		receipt(0, 0, "", "")
+		return "", err
 	}
 	defer resp.Body.Close()
+	// Deferred so every exit path below reports the same fields; it runs
+	// before the body is closed.
+	received := int64(0)
+	defer func() {
+		receipt(resp.StatusCode, received, receiptCacheStatus(resp.Header), receiptPop(resp.Header))
+	}()
 	if resp.StatusCode != http.StatusPartialContent {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return &downloadStatusError{status: resp.StatusCode, text: strings.TrimSpace(string(body)), prefix: "mirror returned"}
+		received = int64(len(body))
+		return "", &downloadStatusError{status: resp.StatusCode, text: strings.TrimSpace(string(body)), prefix: "mirror returned"}
 	}
 	if resp.ContentLength >= 0 && resp.ContentLength != r.Size {
-		return fmt.Errorf("mirror returned %d bytes for %d-byte range", resp.ContentLength, r.Size)
+		return "", fmt.Errorf("mirror returned %d bytes for %d-byte range", resp.ContentLength, r.Size)
+	}
+	header := strings.TrimSpace(resp.Header.Get("Content-Range"))
+	if d.opts.downloadStdout {
+		encoding := strings.TrimSpace(resp.Header.Get("Content-Encoding"))
+		if resp.Uncompressed || len(resp.Header.Values("Content-Encoding")) > 1 || encoding != "" && !strings.EqualFold(encoding, "identity") {
+			return "", errors.New("mirror returned encoded stdout range")
+		}
+		_, total, _ := strings.Cut(header, "/")
+		if header == "" || len(resp.Header.Values("Content-Range")) != 1 || strings.TrimSpace(total) == "*" {
+			return "", errors.New("mirror did not return an exact Content-Range for stdout")
+		}
+	}
+	// Durable mode keeps accepting a 206 without Content-Range for legacy mirrors.
+	if header != "" {
+		if err := validateDownloadContentRange(header, r, planSize); err != nil {
+			return "", err
+		}
 	}
 	attemptBytes := int64(0)
 	success := false
-	writer := &fileRangeWriter{file: out, offset: r.Offset}
 	if d.ui != nil {
 		defer func() {
 			if !success && attemptBytes > 0 {
 				d.ui.addTransferred(-attemptBytes)
 			}
 		}()
-		writer.onWrite = func(n int) {
-			attemptBytes += int64(n)
+	}
+	track := func(n int) {
+		attemptBytes += int64(n)
+		if d.ui != nil {
 			d.ui.addTransferred(int64(n))
 		}
 	}
-	n, err := io.CopyN(writer, resp.Body, r.Size)
+	// io.CopyN hides a reader error when the byte count is exact. Use an
+	// explicit limit so a transport error on the final read still fails the
+	// range instead of marking it resumable.
+	writer := &downloadRangeWriter{out: out, offset: r.Offset, onWrite: track}
+	var hasher hash.Hash
+	if !d.opts.downloadStdout {
+		hasher = sha256.New()
+		writer.digest = hasher
+	}
+	n, err := io.Copy(writer, io.LimitReader(resp.Body, r.Size))
+	received = n
 	if err != nil {
-		return err
+		return "", err
 	}
 	if n != r.Size {
-		return fmt.Errorf("mirror returned %d bytes for %d-byte range", n, r.Size)
+		return "", fmt.Errorf("mirror returned %d bytes for %d-byte range", n, r.Size)
+	}
+	if d.opts.downloadStdout {
+		var extra [1]byte
+		read, err := io.ReadFull(resp.Body, extra[:])
+		received += int64(read)
+		if read != 0 {
+			return "", errors.New("mirror returned trailing bytes after stdout range")
+		}
+		if err != io.EOF {
+			return "", err
+		}
+		success = true
+		return "", nil
 	}
 	success = true
+	return hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
+func validateDownloadContentRange(value string, r protocol.DownloadRange, planSize int64) error {
+	bad := func() error { return fmt.Errorf("mirror returned invalid Content-Range %q", value) }
+	if !strings.HasPrefix(value, "bytes ") {
+		return bad()
+	}
+	parts := strings.Split(strings.TrimPrefix(value, "bytes "), "/")
+	if len(parts) != 2 {
+		return bad()
+	}
+	span := strings.Split(parts[0], "-")
+	if len(span) != 2 || strings.TrimSpace(span[1]) == "*" {
+		return bad()
+	}
+	start, err := strconv.ParseInt(strings.TrimSpace(span[0]), 10, 64)
+	if err != nil {
+		return bad()
+	}
+	end, err := strconv.ParseInt(strings.TrimSpace(span[1]), 10, 64)
+	if err != nil {
+		return bad()
+	}
+	if start != r.Offset || end != r.End || start < 0 || end < start {
+		return fmt.Errorf("mirror returned Content-Range %q for bytes=%d-%d", value, r.Offset, r.End)
+	}
+	totalText := strings.TrimSpace(parts[1])
+	if totalText == "*" {
+		return nil
+	}
+	total, err := strconv.ParseInt(totalText, 10, 64)
+	if err != nil || total <= 0 || (planSize > 0 && total != planSize) {
+		return bad()
+	}
 	return nil
 }
 
-func (d *downloader) configureDownloadProgress(plan protocol.DownloadPlan) {
+// validateDownloadRanges checks that plan ranges exactly tile [0, size) with
+// no gaps or overlaps. The common ordered case is a single linear pass; the
+// unsorted case falls back to sorting copies. This protects range-targeted
+// writes from a plan that would silently leave holes in the resumed file.
+func validateDownloadRanges(plan protocol.DownloadPlan) error {
+	if plan.Size <= 0 {
+		return nil
+	}
+	ranges := plan.Ranges
+	ordered := true
+	for i := 1; i < len(ranges); i++ {
+		if ranges[i].Offset < ranges[i-1].End {
+			ordered = false
+			break
+		}
+	}
+	if !ordered {
+		ranges = append([]protocol.DownloadRange(nil), ranges...)
+		sort.Slice(ranges, func(i, j int) bool { return ranges[i].Offset < ranges[j].Offset })
+	}
+	next := int64(0)
+	for _, r := range ranges {
+		if r.Offset != next || r.End < r.Offset || r.End >= plan.Size {
+			return fmt.Errorf("download ranges leave gap or overlap near byte %d (range %d)", next, r.Index)
+		}
+		next = r.End + 1
+	}
+	if next != plan.Size {
+		return fmt.Errorf("download ranges cover %d of %d bytes", next, plan.Size)
+	}
+	return nil
+}
+
+// downloadTransportParallel is the HTTP connection budget for the download
+// client. An explicit --parallel keeps its exact value, including 32. The
+// implicit download default may use the adaptive worker ceiling, so its
+// transport must allow that global bound; per-origin admission still enforces
+// each mirror's advertised maxParallel.
+func downloadTransportParallel(opts options) int {
+	if !opts.parallelExplicit && opts.download && opts.parallel == defaultDownloadParallel {
+		return maxAdaptiveDownloadParallel
+	}
+	return opts.parallel
+}
+
+// downloadWorkerCount returns the range workers for one plan attempt. An
+// explicit --parallel is honored exactly as before. Without one, a trusted
+// plan may raise the legacy default up to the advertised capacity of the
+// preferred non-master tier; anything incomplete or unusable keeps 32.
+func (d *downloader) downloadWorkerCount(plan protocol.DownloadPlan, pending []protocol.DownloadRange) int {
+	workers := d.opts.parallel
+	adaptive := !d.opts.parallelExplicit &&
+		(d.opts.download || workers == defaultDownloadParallel) &&
+		(workers <= 0 || workers == defaultDownloadParallel)
+	if adaptive {
+		workers = adaptiveDownloadParallel(plan, pending)
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	if len(pending) > 0 && workers > len(pending) {
+		workers = len(pending)
+	}
+	return workers
+}
+
+// adaptiveDownloadParallel derives a conservative worker bound from advertised
+// per-origin capacity, not measured throughput. Only origins authorized for at
+// least one pending range and present in the best non-master tier contribute.
+// Duplicate origin aliases count once. Omitted, negative, conflicting, or
+// unsupported caps fall back to the legacy default. The aggregate is capped
+// before the caller bounds it by pending ranges.
+func adaptiveDownloadParallel(plan protocol.DownloadPlan, pending []protocol.DownloadRange) int {
+	if len(pending) == 0 || len(plan.Mirrors) == 0 {
+		return defaultDownloadParallel
+	}
+	mirrorCount := len(plan.Mirrors)
+	// Cache tier and origin per mirror once; per-range eligibility must not
+	// re-parse URLs or allocate a duplicate-suppression bitmap.
+	tiers := make([]downloadMirrorTier, mirrorCount)
+	origins := make([]string, mirrorCount)
+	for i := range plan.Mirrors {
+		tiers[i] = downloadMirrorTierOf(plan.Mirrors[i], i, plan)
+		origins[i] = routeOriginKey(plan.Mirrors[i].URL)
+	}
+	eligible := make([]bool, mirrorCount)
+	candidates := make([]int, 0, mirrorCount)
+	seen := make([]bool, mirrorCount)
+	for _, r := range pending {
+		candidates = candidates[:0]
+		if len(r.MirrorIndexes) == 0 {
+			for i := 0; i < mirrorCount; i++ {
+				candidates = append(candidates, i)
+			}
+		} else {
+			for _, i := range r.MirrorIndexes {
+				if i >= 0 && i < mirrorCount && !seen[i] {
+					seen[i] = true
+					candidates = append(candidates, i)
+				}
+			}
+			for _, i := range candidates {
+				seen[i] = false
+			}
+		}
+		if len(candidates) > 1 {
+			supported := 0
+			for _, i := range candidates {
+				if plan.Mirrors[i].SupportsRange {
+					supported++
+				}
+			}
+			if supported > 0 && supported < len(candidates) {
+				n := 0
+				for _, i := range candidates {
+					if plan.Mirrors[i].SupportsRange {
+						candidates[n] = i
+						n++
+					}
+				}
+				candidates = candidates[:n]
+			}
+		}
+		for _, i := range candidates {
+			eligible[i] = true
+		}
+	}
+	best := downloadMirrorTier{kind: downloadTierMaster, priority: mirrorCount}
+	haveBest := false
+	for i := range eligible {
+		if !eligible[i] || tiers[i].kind == downloadTierMaster {
+			continue
+		}
+		if !haveBest || downloadMirrorTierRank(tiers[i], best) < 0 {
+			best = tiers[i]
+			haveBest = true
+		}
+	}
+	if !haveBest {
+		// A master-only plan is the emergency relay, not extra capacity.
+		return defaultDownloadParallel
+	}
+	originCaps := make(map[string]int, mirrorCount)
+	total := 0
+	for i := range eligible {
+		if !eligible[i] || downloadMirrorTierRank(tiers[i], best) != 0 {
+			continue
+		}
+		mirror := plan.Mirrors[i]
+		if mirror.MaxParallel <= 0 || !mirror.SupportsRange {
+			return defaultDownloadParallel
+		}
+		origin := origins[i]
+		if origin == "" {
+			return defaultDownloadParallel
+		}
+		if existing, ok := originCaps[origin]; ok {
+			if existing != mirror.MaxParallel {
+				return defaultDownloadParallel
+			}
+			continue
+		}
+		originCaps[origin] = mirror.MaxParallel
+		if total < maxAdaptiveDownloadParallel {
+			if mirror.MaxParallel >= maxAdaptiveDownloadParallel-total {
+				total = maxAdaptiveDownloadParallel
+			} else {
+				total += mirror.MaxParallel
+			}
+		}
+	}
+	if total < 1 {
+		return defaultDownloadParallel
+	}
+	return total
+}
+
+func (d *downloader) configureDownloadProgress(plan protocol.DownloadPlan, pending []protocol.DownloadRange) {
 	if d == nil || d.ui == nil {
 		return
 	}
 	d.ui.configure(plan.FileName, plan.Size, int64(len(plan.Ranges)))
-	workers := d.opts.parallel
-	if workers < 1 {
-		workers = 1
-	}
-	if len(plan.Ranges) > 0 && workers > len(plan.Ranges) {
-		workers = len(plan.Ranges)
+	workers := 0
+	if len(pending) > 0 {
+		workers = d.downloadWorkerCount(plan, pending)
 	}
 	detail := fmt.Sprintf("%d %s · %d workers · %d %s",
 		len(plan.Mirrors),
@@ -631,27 +1513,273 @@ func (d *downloader) configureDownloadProgress(plan protocol.DownloadPlan) {
 	d.ui.setPlan(detail)
 }
 
-func orderedDownloadMirrorIndexes(plan protocol.DownloadPlan, r protocol.DownloadRange) []int {
-	out := make([]int, 0, len(plan.Mirrors))
-	seen := make(map[int]struct{}, len(plan.Mirrors))
-	add := func(idx int) {
-		if idx < 0 || idx >= len(plan.Mirrors) {
-			return
+// downloadTier is the failover cohort a mirror belongs to. Node mirrors are
+// grouped by FailoverPriority (the smallest value is the preferred tier).
+// The URL query (fallback=master), not the index or NodeID, identifies the
+// master fallback; it is always the last tier even when a stale NodeID is
+// present. Standby mirrors are node-less mirrors with an explicit failover
+// priority. A plan with a single ordinary mirror uses it normally.
+type downloadTier int
+
+const (
+	downloadTierNode downloadTier = iota
+	downloadTierStandby
+	downloadTierMaster
+)
+
+type downloadMirrorTier struct {
+	kind     downloadTier
+	priority int
+}
+
+func downloadMirrorTierOf(mirror protocol.DownloadMirror, index int, plan protocol.DownloadPlan) downloadMirrorTier {
+	isMaster := downloadIsMasterFallback(mirror.URL)
+	// The fallback marker wins over NodeID: a master URL is always the last
+	// tier even when a plan carries a stale node label on it.
+	if isMaster {
+		return downloadMirrorTier{kind: downloadTierMaster, priority: index}
+	}
+	if strings.TrimSpace(mirror.NodeID) != "" {
+		priority := mirror.FailoverPriority
+		if priority == 0 && len(plan.Mirrors) > 1 {
+			// Legacy plans omit FailoverPriority. Keep all node mirrors in the
+			// same tier instead of treating a missing value as a special tier.
+			priority = -1
 		}
-		if _, ok := seen[idx]; ok {
-			return
+		return downloadMirrorTier{kind: downloadTierNode, priority: priority}
+	}
+	if len(plan.Mirrors) == 1 && mirror.FailoverPriority == 0 {
+		return downloadMirrorTier{kind: downloadTierMaster, priority: index}
+	}
+	// A node-less mirror with an explicit failover priority is a standby,
+	// not the canonical master fallback.
+	return downloadMirrorTier{kind: downloadTierStandby, priority: mirror.FailoverPriority}
+}
+
+func downloadIsMasterFallback(raw string) bool {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(parsed.Query().Get("fallback"), "master")
+}
+
+// downloadMirrorTierRank orders tiers from the preferred node cohort through
+// standby cohorts to the canonical master fallback.
+func downloadMirrorTierRank(a, b downloadMirrorTier) int {
+	if a.kind != b.kind {
+		return int(a.kind) - int(b.kind)
+	}
+	if a.priority < b.priority {
+		return -1
+	}
+	if a.priority > b.priority {
+		return 1
+	}
+	return 0
+}
+
+// eligibleDownloadMirrors returns the range's authorized mirror subset in
+// failover-tier order. A range with an explicit MirrorIndexes list is limited
+// to that list, preserving the server's authorization decision. Mirrors with
+// range support disabled are skipped when alternatives exist.
+func eligibleDownloadMirrors(plan protocol.DownloadPlan, r protocol.DownloadRange) []int {
+	indexes := appendEligibleDownloadMirrors(nil, plan, r)
+	sort.SliceStable(indexes, func(i, j int) bool {
+		a := downloadMirrorTierOf(plan.Mirrors[indexes[i]], indexes[i], plan)
+		b := downloadMirrorTierOf(plan.Mirrors[indexes[j]], indexes[j], plan)
+		if rank := downloadMirrorTierRank(a, b); rank != 0 {
+			return rank < 0
 		}
-		seen[idx] = struct{}{}
-		out = append(out, idx)
+		// Within a tier, prefer the range's own primary, then plan order.
+		ai := indexes[i] == r.PrimaryMirror
+		bi := indexes[j] == r.PrimaryMirror
+		if ai != bi {
+			return ai
+		}
+		return indexes[i] < indexes[j]
+	})
+	return indexes
+}
+
+// appendEligibleDownloadMirrors is shared by probe admission and data routing.
+// A caller that only needs the union can reuse dst and skip sorting by tier.
+func appendEligibleDownloadMirrors(dst []int, plan protocol.DownloadPlan, r protocol.DownloadRange) []int {
+	start := len(dst)
+	if len(r.MirrorIndexes) == 0 {
+		for i := range plan.Mirrors {
+			dst = append(dst, i)
+		}
+	} else {
+		// Bounded bitmap for duplicate suppression: plan indexes are normally
+		// small and the explicit list is short, so this stays linear instead of
+		// rescanning dst for every listed index.
+		capacity := len(plan.Mirrors) + len(dst)
+		seen := make([]bool, capacity)
+		for _, i := range dst[start:] {
+			if i >= 0 && i < len(seen) {
+				seen[i] = true
+			}
+		}
+		for _, i := range r.MirrorIndexes {
+			if i >= 0 && i < len(plan.Mirrors) && !seen[i] {
+				seen[i] = true
+				dst = append(dst, i)
+			}
+		}
 	}
-	add(r.PrimaryMirror)
-	for _, idx := range r.MirrorIndexes {
-		add(idx)
+	if len(dst)-start > 1 {
+		n := start
+		for _, i := range dst[start:] {
+			if plan.Mirrors[i].SupportsRange {
+				dst[n] = i
+				n++
+			}
+		}
+		if n > start {
+			dst = dst[:n]
+		}
 	}
-	for idx := range plan.Mirrors {
-		add(idx)
+	return dst
+}
+
+// downloadCandidatesForAttempt groups eligible mirrors by failover tier and
+// selects the best tier with at least one healthy route. A busy mirror is
+// still preferred over a lower-priority tier: capacity pressure within the
+// tier is handled by admission fallback, not by bypassing the server's
+// failover order.
+// Speed/load feedback only reorders mirrors within the selected tier. Stdout
+// workers additionally keep the range's planned physical lane first so a
+// healthy secondary lane is used as soon as it is verified instead of
+// inheriting the first lane's measured throughput.
+func (d *downloader) downloadCandidatesForAttempt(ctx context.Context, plan protocol.DownloadPlan, r protocol.DownloadRange, indexes []int, tried map[int]struct{}) []int {
+	if len(indexes) == 0 {
+		return nil
 	}
-	return out
+	now := time.Now()
+	primaryNode := ""
+	if d.opts.downloadStdout {
+		primaryNode = downloadRangePrimaryPhysicalNode(plan, r)
+	}
+	// Walk tiers in order; indexes are already sorted by tier.
+	var tier []int
+	var tierRank downloadMirrorTier
+	flush := func() []int {
+		if len(tier) == 0 {
+			return nil
+		}
+		healthy := make([]int, 0, len(tier))
+		for _, idx := range tier {
+			if _, done := tried[idx]; done {
+				continue
+			}
+			if d.routes == nil || d.routes.available(plan.Mirrors[idx].URL, now) {
+				healthy = append(healthy, idx)
+			}
+		}
+		if len(healthy) == 0 {
+			return nil
+		}
+		// Prefer mirrors with a free slot; if every mirror in the tier is
+		// saturated, keep them all so the worker can wait for a release.
+		ready := make([]int, 0, len(healthy))
+		busy := make([]int, 0, len(healthy))
+		for _, idx := range healthy {
+			mirror := plan.Mirrors[idx]
+			if d.downloadRoutes != nil && !d.downloadRoutes.canStart(routeOriginKey(mirror.URL), mirror.MaxParallel) {
+				busy = append(busy, idx)
+			} else {
+				ready = append(ready, idx)
+			}
+		}
+		if primaryNode != "" {
+			ready = d.orderStdoutCandidates(plan, ready, primaryNode)
+			busy = d.orderStdoutCandidates(plan, busy, primaryNode)
+		} else {
+			ready = d.orderDownloadCandidates(plan, ready)
+			busy = d.orderDownloadCandidates(plan, busy)
+		}
+		return append(ready, busy...)
+	}
+	for _, idx := range indexes {
+		rank := downloadMirrorTierOf(plan.Mirrors[idx], idx, plan)
+		if tier == nil {
+			tier = []int{idx}
+			tierRank = rank
+			continue
+		}
+		if downloadMirrorTierRank(rank, tierRank) == 0 {
+			tier = append(tier, idx)
+			continue
+		}
+		if candidates := flush(); len(candidates) > 0 {
+			return candidates
+		}
+		tier = []int{idx}
+		tierRank = rank
+	}
+	if candidates := flush(); len(candidates) > 0 {
+		return candidates
+	}
+	// Every eligible route is in cooldown: permit one recovery attempt on the
+	// preferred mirror, matching the original single-origin behavior.
+	if err := ctx.Err(); err != nil {
+		return nil
+	}
+	for _, idx := range indexes {
+		if _, done := tried[idx]; !done {
+			return []int{idx}
+		}
+	}
+	return nil
+}
+
+func (d *downloader) orderDownloadCandidates(plan protocol.DownloadPlan, indexes []int) []int {
+	if len(indexes) < 2 || d.downloadRoutes == nil {
+		return indexes
+	}
+	ranked := append([]int(nil), indexes...)
+	sort.SliceStable(ranked, func(i, j int) bool {
+		a := plan.Mirrors[ranked[i]]
+		b := plan.Mirrors[ranked[j]]
+		return d.downloadRoutes.score(routeOriginKey(a.URL), a.MaxParallel) >
+			d.downloadRoutes.score(routeOriginKey(b.URL), b.MaxParallel)
+	})
+	return ranked
+}
+
+// downloadRangePrimaryPhysicalNode returns the physical lane the server
+// planned as the range's primary. Stdout workers prefer it over a different
+// lane that merely has free capacity.
+func downloadRangePrimaryPhysicalNode(plan protocol.DownloadPlan, r protocol.DownloadRange) string {
+	if r.PrimaryMirror < 0 || r.PrimaryMirror >= len(plan.Mirrors) {
+		return ""
+	}
+	mirror := plan.Mirrors[r.PrimaryMirror]
+	return uploadPhysicalNodeKey(uploadRouteTarget{rawURL: mirror.URL, nodeID: mirror.NodeID})
+}
+
+// orderStdoutCandidates keeps mirrors on the range's planned physical node
+// ahead of other same-tier lanes. Throughput feedback still orders candidates
+// inside each group, and a busy primary drops into the busy list so a free
+// peer can serve instead.
+func (d *downloader) orderStdoutCandidates(plan protocol.DownloadPlan, indexes []int, primaryNode string) []int {
+	if len(indexes) < 2 {
+		return indexes
+	}
+	primary := make([]int, 0, len(indexes))
+	other := indexes[:0]
+	for _, idx := range indexes {
+		mirror := plan.Mirrors[idx]
+		if uploadPhysicalNodeKey(uploadRouteTarget{rawURL: mirror.URL, nodeID: mirror.NodeID}) == primaryNode {
+			primary = append(primary, idx)
+			continue
+		}
+		other = append(other, idx)
+	}
+	primary = d.orderDownloadCandidates(plan, primary)
+	other = d.orderDownloadCandidates(plan, other)
+	return append(primary, other...)
 }
 
 func parseDownloadRef(raw string, defaultBase *url.URL) (downloadRef, error) {
@@ -729,9 +1857,6 @@ func resolveDownloadOutputPath(raw string, fileName string, fileID string) (stri
 	target := strings.TrimSpace(raw)
 	if target == "" {
 		return name, nil
-	}
-	if target == "-" {
-		return "", errors.New("--download-output=- is not supported with planned parallel downloads")
 	}
 	if info, err := os.Stat(target); err == nil && info.IsDir() {
 		return filepath.Join(target, name), nil
