@@ -196,7 +196,7 @@ func (u *uploader) uploadEmptyWithRetry(ctx context.Context, src *sourceFile, ur
 	for attempt := 0; ; attempt++ {
 		body, status, err := u.uploadEmptyOnce(ctx, src, attempt)
 		if err == nil {
-			urls.set(body)
+			urls.set(publicResultURL(body, u.opts.speedtest))
 			return nil
 		}
 		lastErr = err
@@ -335,7 +335,7 @@ func (u *uploader) retryChunkUpload(
 	for attempt := 0; ; attempt++ {
 		body, status, err := u.doChunkAttempt(ctx, chunkIndex, finalChunk, attempt, once)
 		if err == nil {
-			urls.set(body)
+			urls.set(publicResultURL(body, u.opts.speedtest))
 			success = true
 			return nil
 		}
@@ -659,7 +659,7 @@ func (u *uploader) uploadPUTWithTimeout(
 		debugRecordDuration(&dbg.httpNanos, &dbg.httpCount, &dbg.httpMaxNanos, d)
 	}
 	if err != nil {
-		requestErr := &requestError{cause: err, route: target.rawURL, fallback: target.fallback, master: target.master}
+		requestErr := &requestError{cause: redactTransportError("upload chunk", err), route: target.rawURL, fallback: target.fallback, master: target.master}
 		u.debugRouteOutcome(target.rawURL, 0, requestErr)
 		if u.routes != nil {
 			u.routes.failure(target.rawURL, 0, requestErr)
@@ -726,7 +726,7 @@ func (u *uploader) uploadPUTWithTimeout(
 	respBody := strings.TrimSpace(string(bodyBytes))
 	requestErr := &requestError{
 		status:        resp.StatusCode,
-		body:          respBody,
+		body:          publicUploadErrorBody(respBody),
 		route:         target.rawURL,
 		fallback:      target.fallback,
 		master:        target.master,
@@ -799,7 +799,7 @@ func (l *uploadBodyLease) releaseWritten() {
 		// An HTTP/2 lane limits concurrent request-body writers, not requests
 		// awaiting a response. Once net/http reports WroteRequest, the stream no
 		// longer contributes upload bytes and the same connection can safely
-		// carry the next body while Discord confirmation is still pending.
+		// carry the next body while the server is still confirming the chunk.
 		if l.connectionPool != nil && l.connectionLane >= 0 {
 			l.connectionPool <- l.connectionLane
 		}
@@ -1089,7 +1089,7 @@ func (u *uploader) requestFinalizeUpload(ctx context.Context, fileID string, wai
 			if ctx != nil && ctx.Err() != nil {
 				return result, ctx.Err()
 			}
-			return result, err
+			return result, redactTransportError("upload finalize", err)
 		}
 		// Network/API blips can happen while finalization is still in progress.
 		return result, nil
@@ -1104,8 +1104,16 @@ func (u *uploader) requestFinalizeUpload(ctx context.Context, fileID string, wai
 
 	switch {
 	case resp.StatusCode >= 200 && resp.StatusCode < 300:
+		// An empty 200 still means READY; the public link then comes from the
+		// prepare plan. A non-empty body must be a safe absolute public URL.
+		if bodyText != "" {
+			publicURL, urlErr := validatePublicURL(bodyText)
+			if urlErr != nil {
+				return result, urlErr
+			}
+			result.finalURL = publicURL
+		}
 		result.ready = true
-		result.finalURL = bodyText
 		return result, nil
 	case statusMayStillFinalize(resp.StatusCode):
 		return result, nil
@@ -1148,7 +1156,7 @@ func (u *uploader) probeMetadata(ctx context.Context, fileID string, wait time.D
 			if ctx != nil && ctx.Err() != nil {
 				return false, false, ctx.Err()
 			}
-			return false, false, err
+			return false, false, redactTransportError("upload metadata", err)
 		}
 		return false, false, nil
 	}
@@ -1205,7 +1213,7 @@ func (u *uploader) probeHead(ctx context.Context, publicURL string) (finalizatio
 			if ctx != nil && ctx.Err() != nil {
 				return result, ctx.Err()
 			}
-			return result, err
+			return result, redactTransportError("upload probe", err)
 		}
 		return result, nil
 	}

@@ -402,7 +402,7 @@ func TestRunDownloadCreatesEmptyFileWithoutMirrorRequest(t *testing.T) {
 func TestRunDownloadHTTPErrorDoesNotExposePrivateProviderDetails(t *testing.T) {
 	const fileID = "Private01"
 	const fileName = "file.bin"
-	privateBody := "Discord provider URL https://cdn.discordapp.com/private/webhook bot token idou-master backend internal scheduler"
+	privateBody := "vendor URL https://cdn.vendor.invalid/private/webhook bot token idou-master backend internal scheduler"
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {

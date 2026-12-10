@@ -18,7 +18,9 @@ import (
 	"github.com/mydearniko/idoud/internal/protocol"
 )
 
-const receiptTestHost = "test.ams.de5.net"
+// receiptTestHost is a reserved .test name; the client dials the local
+// httptest server regardless, so no real route or environment is referenced.
+const receiptTestHost = "node.test"
 
 // TestReceiptLinesForChunkPUTAndRangeGET drives one chunk PUT and one range GET
 // through the real transfer paths against a local server that is dialed under

@@ -189,7 +189,7 @@ func runTransfer(args []string) int {
 func shouldCreateAutomaticUploadSubdomains(opts options) bool {
 	// The speed-test endpoint does not return an upload plan that replaces this
 	// pool. Generating 1.idoud.cc..N.idoud.cc there therefore turns a benchmark
-	// into DNS failures once the small historical DNS set is exhausted. An
+	// into DNS failures once the configured DNS set is exhausted. An
 	// explicitly requested --subdomains value is still handled by the caller.
 	return !opts.speedtest &&
 		len(opts.serverBases) == 1 &&

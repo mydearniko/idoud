@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -96,7 +97,7 @@ func strictReceipts() *strictReceiptWriter {
 		if path == "" {
 			return
 		}
-		file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
 			stderrLogf("strict receipts: open %s: %v", path, err)
 			return
@@ -484,10 +485,12 @@ type strictWallDoc struct {
 }
 
 // strictRedactedArgv preserves the recorded argv shape for evidence while
-// replacing the value of an explicit upload key. Go's flag package accepts
-// one or two dashes for registered names and an optional =VALUE, so the
-// flag-name portion is normalized before matching k/upload-key. Only the
-// copied value is changed; actual argv is never mutated and no field is added.
+// replacing the value of an explicit upload key or password and stripping
+// request credentials from recorded URLs. Go's flag package accepts one or two
+// dashes for registered names and an optional =VALUE, so the flag-name portion
+// is normalized before matching. Only the copied value is changed; actual argv
+// is never mutated, wire URLs are untouched, and no field or argument is added
+// or removed.
 func strictRedactedArgv(argv []string) []string {
 	if len(argv) == 0 {
 		return nil
@@ -498,12 +501,10 @@ func strictRedactedArgv(argv []string) []string {
 		if len(arg) < 2 || arg[0] != '-' || arg == "--" {
 			continue
 		}
-		name := strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-")
-		hasValue := false
-		if eq := strings.IndexByte(name, '='); eq >= 0 {
-			name, hasValue = name[:eq], true
-		}
-		if name != "k" && name != "upload-key" {
+		name, _, hasValue := strictFlagParts(arg)
+		switch name {
+		case "k", "upload-key", "P", "password":
+		default:
 			continue
 		}
 		if hasValue {
@@ -514,7 +515,60 @@ func strictRedactedArgv(argv []string) []string {
 			out[i+1] = "[REDACTED]"
 		}
 	}
+	for i := range out {
+		arg := out[i]
+		if strings.HasPrefix(arg, "-") && arg != "-" {
+			if name, value, inline := strictFlagParts(arg); inline && (name == "server" || name == "s") {
+				out[i] = strings.SplitN(arg, "=", 2)[0] + "=" + strictRedactedServerList(value)
+			}
+			continue
+		}
+		if i > 0 && strings.HasPrefix(out[i-1], "-") && out[i-1] != "-" {
+			if name, _, inline := strictFlagParts(out[i-1]); !inline && (name == "server" || name == "s") {
+				out[i] = strictRedactedServerList(arg)
+				continue
+			}
+		}
+		out[i] = strictRedactedURL(arg)
+	}
 	return out
+}
+
+// strictFlagParts splits "-name=value", "--name=value" or "-name".
+func strictFlagParts(arg string) (name, value string, inline bool) {
+	name = strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-")
+	if eq := strings.IndexByte(name, '='); eq >= 0 {
+		return name[:eq], name[eq+1:], true
+	}
+	return name, "", false
+}
+
+// strictRedactedURL removes URL userinfo, query and fragment from the recorded
+// copy. Paths and origins are kept so the evidence still names the endpoint.
+func strictRedactedURL(raw string) string {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed == nil || parsed.Scheme == "" || parsed.Host == "" {
+		return raw
+	}
+	if parsed.User == nil && parsed.RawQuery == "" && !parsed.ForceQuery && parsed.Fragment == "" {
+		return raw
+	}
+	parsed.User = nil
+	parsed.RawQuery = ""
+	parsed.ForceQuery = false
+	parsed.Fragment = ""
+	parsed.RawFragment = ""
+	return parsed.String()
+}
+
+// strictRedactedServerList sanitizes each origin in a comma-separated
+// --server value without changing the argument count or order.
+func strictRedactedServerList(raw string) string {
+	parts := strings.Split(raw, ",")
+	for i, part := range parts {
+		parts[i] = strictRedactedURL(strings.TrimSpace(part))
+	}
+	return strings.Join(parts, ",")
 }
 
 // strictRunInfo carries the paths a successful run can certify. Exit points
@@ -589,14 +643,14 @@ func strictWriteWallInfo(op string, rc int, runErr error, info strictRunInfo) {
 	doc.BinarySHA256 = strictBinarySHA256()
 	doc.TExitNS = strictNowNS()
 	if runErr != nil {
-		doc.Error = runErr.Error()
+		doc.Error = publicRunError(runErr)
 	}
 	line, err := json.Marshal(doc)
 	if err != nil {
 		return
 	}
 	line = append(line, '\n')
-	if err := os.WriteFile(path, line, 0o644); err != nil {
+	if err := os.WriteFile(path, line, 0o600); err != nil {
 		stderrLogf("strict wall: write %s: %v", path, err)
 	}
 }

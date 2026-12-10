@@ -2,7 +2,6 @@ package cli
 
 import (
 	"net"
-	"slices"
 	"strings"
 	"sync"
 )
@@ -35,18 +34,14 @@ func (s *chunkOriginIPSet) add(ip string) (added bool, count int) {
 	return true, count
 }
 
-func (s *chunkOriginIPSet) list() []string {
+func (s *chunkOriginIPSet) count() int {
 	if s == nil {
-		return nil
+		return 0
 	}
 	s.mu.Lock()
-	out := make([]string, 0, len(s.seen))
-	for ip := range s.seen {
-		out = append(out, ip)
-	}
+	count := len(s.seen)
 	s.mu.Unlock()
-	slices.Sort(out)
-	return out
+	return count
 }
 
 func normalizeRemoteIP(addr net.Addr) string {
@@ -81,21 +76,14 @@ func (u *uploader) recordChunkRemoteIP(addr net.Addr) {
 	if !added {
 		return
 	}
-	ips := u.chunkIPs.list()
-	if len(ips) == 0 {
-		return
-	}
-	u.logf("chunk_origin_ips count=%d ips=%s", count, strings.Join(ips, ","))
+	// Count distinct origins only: resolved addresses are infrastructure detail
+	// and never belong on a terminal or in a log stream.
+	u.logf("chunk_origin_ips count=%d ips=-", count)
 }
 
 func (u *uploader) logChunkOriginIPs() {
 	if u == nil {
 		return
 	}
-	ips := u.chunkIPs.list()
-	if len(ips) == 0 {
-		u.logf("chunk_origin_ips count=0 ips=-")
-		return
-	}
-	u.logf("chunk_origin_ips count=%d ips=%s", len(ips), strings.Join(ips, ","))
+	u.logf("chunk_origin_ips count=%d ips=-", u.chunkIPs.count())
 }

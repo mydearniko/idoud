@@ -179,7 +179,7 @@ func (u releaseUpdater) latestRelease(ctx context.Context) (updateRelease, error
 	baseURL := strings.TrimRight(strings.TrimSpace(u.baseURL), "/")
 	parsedBase, err := url.Parse(baseURL)
 	if err != nil || parsedBase.Scheme == "" || parsedBase.Host == "" {
-		return updateRelease{}, fmt.Errorf("invalid update repository URL %q", u.baseURL)
+		return updateRelease{}, errors.New("invalid update repository URL")
 	}
 	assetName, err := updateAssetName(u.goos, u.goarch)
 	if err != nil {
@@ -193,7 +193,7 @@ func (u releaseUpdater) latestRelease(ctx context.Context) (updateRelease, error
 	}
 	version := normalizeReleaseVersion(tag)
 	if _, valid := releaseVersionParts(version); !valid {
-		return updateRelease{}, fmt.Errorf("latest release has unsupported version tag %q", tag)
+		return updateRelease{}, errors.New("latest release has an unsupported version tag")
 	}
 	pinnedChecksumsURL := baseURL + "/releases/download/" + url.PathEscape(tag) + "/" + updateChecksumsName
 	resp, err := u.getWithRetry(ctx, pinnedChecksumsURL)
@@ -420,7 +420,7 @@ func updateTagFromRedirect(finalURL *url.URL) (string, error) {
 			return tag, nil
 		}
 	}
-	return "", fmt.Errorf("could not determine release version from %s", finalURL.Redacted())
+	return "", errors.New("could not determine release version from the redirect URL")
 }
 
 func checksumForUpdateAsset(checksums []byte, assetName string) ([]byte, error) {
@@ -525,7 +525,9 @@ func validateUpdateExecutable(parent context.Context, executablePath, expectedVe
 	got := normalizeReleaseVersion(output.String())
 	want := normalizeReleaseVersion(expectedVersion)
 	if got != want {
-		return fmt.Errorf("downloaded binary reported version %q, expected %q", got, want)
+		// Never echo the downloaded binary's arbitrary output or the raw tag;
+		// the expected version was already validated by the release parser.
+		return fmt.Errorf("downloaded binary did not report the expected version %q", want)
 	}
 	return nil
 }
@@ -533,6 +535,12 @@ func validateUpdateExecutable(parent context.Context, executablePath, expectedVe
 func friendlyUpdateError(err error) error {
 	if errors.Is(err, os.ErrPermission) {
 		return fmt.Errorf("%w; rerun from an elevated shell or install idoud in a user-writable directory", err)
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		// Keep the failure diagnosable as a timeout/DNS/TLS category without
+		// printing the request URL, credentials, query or nested transport text.
+		return redactTransportError("self-update", err)
 	}
 	return err
 }

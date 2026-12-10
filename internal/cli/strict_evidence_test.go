@@ -310,6 +310,42 @@ func TestStrictWallArgvRedaction(t *testing.T) {
 			t.Fatalf("ordinary argv changed: got %q want %q", got, plain)
 		}
 	})
+
+	t.Run("normal argv round-trips exactly", func(t *testing.T) {
+		normal := []string{"/usr/local/bin/idoud", "--no-progress", "-S", "--server", "https://idoud.cc", "-o", "url", "/tmp/payload.bin"}
+		got := strictRedactedArgv(normal)
+		if strings.Join(got, "\x00") != strings.Join(normal, "\x00") {
+			t.Fatalf("normal argv changed: got %q want %q", got, normal)
+		}
+	})
+
+	t.Run("url credentials stripped from recorded copies", func(t *testing.T) {
+		synthetic := "SYNTHETIC-PASSWORD-DO-NOT-USE"
+		got := strictRedactedArgv([]string{
+			"idoud",
+			"--server", "https://u:" + synthetic + "@a.test:8443/base?token=SYNTHETIC-TOKEN#frag,https://b.test/y?z=2",
+			"-s=https://u:" + synthetic + "@c.test/path?q=1",
+			"https://u:" + synthetic + "@node.test/f?t=SYNTHETIC-TOKEN#frag",
+		})
+		want := []string{
+			"idoud",
+			"--server", "https://a.test:8443/base,https://b.test/y",
+			"-s=https://c.test/path",
+			"https://node.test/f",
+		}
+		if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
+			t.Fatalf("redacted argv mismatch:\n got %q\nwant %q", got, want)
+		}
+		joined := strings.Join(got, " ")
+		for _, leak := range []string{synthetic, "SYNTHETIC-TOKEN", "#frag", "?q=1"} {
+			if strings.Contains(joined, leak) {
+				t.Fatalf("recorded argv leaked %q: %q", leak, joined)
+			}
+		}
+		if len(got) != 5 {
+			t.Fatalf("argv count changed: got %d want 5", len(got))
+		}
+	})
 }
 
 // TestStrictEvidenceDisabled pins the zero-behaviour gate: with the variables

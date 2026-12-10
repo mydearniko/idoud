@@ -158,7 +158,7 @@ func (u *uploader) prepareUploadOnce(ctx context.Context, src *sourceFile) error
 
 	resp, err := u.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("upload prepare failed: %w", &requestError{cause: err})
+		return fmt.Errorf("upload prepare failed: %w", &requestError{cause: redactTransportError("upload prepare", err)})
 	}
 	defer resp.Body.Close()
 
@@ -168,7 +168,7 @@ func (u *uploader) prepareUploadOnce(ctx context.Context, src *sourceFile) error
 		retryAfter, retryAfterSet := retryAfterFromResponse(resp, time.Now())
 		return fmt.Errorf("upload prepare failed: %w", &requestError{
 			status:        resp.StatusCode,
-			body:          publicUploadPrepareErrorBody(bodyText),
+			body:          publicUploadErrorBody(bodyText),
 			retryAfter:    retryAfter,
 			retryAfterSet: retryAfterSet,
 			rateBucket:    uploadCooldownHeaderValue(resp.Header, "X-RateLimit-Bucket"),
@@ -190,7 +190,10 @@ func (u *uploader) prepareUploadOnce(ctx context.Context, src *sourceFile) error
 	return u.applyPreparedUploadURL(src, bodyText)
 }
 
-func publicUploadPrepareErrorBody(body string) string {
+// publicUploadErrorBody maps a server-supplied error body to a known public
+// protocol category. Anything unrecognized is dropped: the caller still shows
+// the HTTP status, but never arbitrary upstream text.
+func publicUploadErrorBody(body string) string {
 	body = strings.TrimSpace(body)
 	switch body {
 	case "upload password is too long",
@@ -208,7 +211,10 @@ func publicUploadPrepareErrorBody(body string) string {
 		"upload route unavailable",
 		"failed to store archive sizes",
 		"failed to apply archive sizes",
-		"failed to start upload":
+		"failed to start upload",
+		"upload buffer is busy, retry",
+		"upload buffer unavailable",
+		"request timed out while waiting for upload buffer":
 		return body
 	default:
 		return ""
@@ -222,6 +228,10 @@ func (u *uploader) applyUploadPreparePlan(src *sourceFile, plan protocol.UploadP
 	publicURL := strings.TrimSpace(plan.URL)
 	if publicURL == "" {
 		return errors.New("upload prepare returned an empty public URL")
+	}
+	publicURL, err := validatePublicURL(publicURL)
+	if err != nil {
+		return errors.New("upload prepare returned an invalid public URL")
 	}
 	if u.opts.chunkSizeExplicit && u.opts.chunkSize != plan.ChunkSize {
 		return fmt.Errorf("server selected chunk size %d bytes; remove --chunk-size", plan.ChunkSize)
@@ -303,7 +313,7 @@ func (u *uploader) applyUploadPreparePlan(src *sourceFile, plan protocol.UploadP
 				}
 				parsed, err := url.Parse(target)
 				if err != nil || parsed == nil || parsed.Scheme == "" || parsed.Host == "" {
-					return nil, nil, nil, fmt.Errorf("invalid upload node URL: %s", target)
+					return nil, nil, nil, errors.New("invalid upload node URL")
 				}
 				route := uploadRouteTarget{
 					rawURL:           target,
@@ -418,7 +428,7 @@ func preparedPlanFallbackTarget(publicURL string, uploadPath string) (string, er
 func joinUploadBaseAndPath(rawBase string, uploadPath string) (string, error) {
 	base, err := normalizeServerURL(rawBase)
 	if err != nil {
-		return "", fmt.Errorf("invalid upload node URL: %w", err)
+		return "", errors.New("invalid upload node URL")
 	}
 	base.RawQuery = ""
 	base.Fragment = ""
@@ -441,7 +451,11 @@ func applyPreparedUploadURL(src *sourceFile, raw string) error {
 	if raw == "" {
 		return errors.New("upload prepare returned an empty upload URL")
 	}
-	return applyPreparedUploadTargets(src, []string{raw}, nil)
+	publicURL, err := validatePublicURL(raw)
+	if err != nil {
+		return errors.New("upload prepare returned an invalid public URL")
+	}
+	return applyPreparedUploadTargets(src, []string{publicURL}, nil)
 }
 
 func (u *uploader) applyPreparedUploadURL(src *sourceFile, raw string) error {
@@ -490,7 +504,7 @@ func applyPreparedUploadTargets(src *sourceFile, targets []string, schedule []in
 		}
 		parsed, err := url.Parse(target)
 		if err != nil || parsed == nil || parsed.Scheme == "" || parsed.Host == "" {
-			return fmt.Errorf("invalid prepared upload URL: %s", target)
+			return errors.New("upload prepare returned an invalid upload target URL")
 		}
 		uploadURLs = append(uploadURLs, parsed.String())
 		parsedURLs = append(parsedURLs, parsed)

@@ -26,6 +26,12 @@ Build from source:
 go build -trimpath -ldflags="-s -w" -o idoud .
 ```
 
+`-trimpath` keeps your local build directory out of the executable; a plain
+`go build` records absolute source paths in the binary. `-ldflags="-s -w"` drops
+the symbol table and DWARF data. A local build reports `dev` as its version
+unless you stamp one with `-X main.version=$(git describe --tags)`; the VCS
+revision and commit time stay embedded as usual.
+
 ## Use
 
 `--download-stdout-window SIZE` raises the bounded stdout range window for a
@@ -212,3 +218,7 @@ server-provided plans are the production source of truth.
 go test ./...
 go vet ./...
 ```
+
+Releases are built by GoReleaser from `.goreleaser.yml` with `-trimpath`,
+`-s -w`, and the tag stamped into `main.version`. Each release publishes raw
+per-platform binaries plus `checksums.txt`.

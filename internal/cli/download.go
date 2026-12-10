@@ -291,9 +291,11 @@ type downloadResumeState struct {
 	Digests   map[string]string `json:"digests,omitempty"`
 }
 
+// downloadStatusError is the public classification of a non-success mirror or
+// plan response. It deliberately carries no response text: the status is the
+// only server-controlled fact the CLI may print.
 type downloadStatusError struct {
 	status int
-	text   string
 	prefix string
 }
 
@@ -306,9 +308,6 @@ func (e *downloadStatusError) Error() string {
 		prefix = "http status"
 	} else {
 		prefix += " http status"
-	}
-	if e.text != "" {
-		return fmt.Sprintf("%s %d: %s", prefix, e.status, e.text)
 	}
 	return fmt.Sprintf("%s %d", prefix, e.status)
 }
@@ -462,7 +461,7 @@ func (d *downloader) fetchDownloadPlan(ctx context.Context, ref downloadRef) (pr
 	}
 	resp, err := d.client.Do(req)
 	if err != nil {
-		return protocol.DownloadPlan{}, fmt.Errorf("download plan failed: %w", err)
+		return protocol.DownloadPlan{}, transportErrorf("download plan", err)
 	}
 	defer resp.Body.Close()
 	body, readErr := readDownloadPlanBody(resp.Body)
@@ -1168,7 +1167,7 @@ func (d *downloader) downloadRangeOnce(ctx context.Context, out io.WriterAt, mir
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, mirror.URL, nil)
 	if err != nil {
-		return "", err
+		return "", errors.New("invalid download mirror URL")
 	}
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", r.Offset, r.End))
 	if d.opts.downloadStdout {
@@ -1199,7 +1198,7 @@ func (d *downloader) downloadRangeOnce(ctx context.Context, out io.WriterAt, mir
 	resp, err := d.client.Do(req)
 	if err != nil {
 		receipt(0, 0, "", "")
-		return "", err
+		return "", redactTransportError("download range", err)
 	}
 	defer resp.Body.Close()
 	// Deferred so every exit path below reports the same fields; it runs
@@ -1209,9 +1208,10 @@ func (d *downloader) downloadRangeOnce(ctx context.Context, out io.WriterAt, mir
 		receipt(resp.StatusCode, received, receiptCacheStatus(resp.Header), receiptPop(resp.Header))
 	}()
 	if resp.StatusCode != http.StatusPartialContent {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		received = int64(len(body))
-		return "", &downloadStatusError{status: resp.StatusCode, text: strings.TrimSpace(string(body)), prefix: "mirror returned"}
+		// Drain a bounded prefix so the connection can be reused and count it
+		// for the receipt; the bytes are server-controlled and never printed.
+		received, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return "", &downloadStatusError{status: resp.StatusCode, prefix: "mirror returned"}
 	}
 	if resp.ContentLength >= 0 && resp.ContentLength != r.Size {
 		return "", fmt.Errorf("mirror returned %d bytes for %d-byte range", resp.ContentLength, r.Size)
@@ -1283,7 +1283,7 @@ func (d *downloader) downloadRangeOnce(ctx context.Context, out io.WriterAt, mir
 }
 
 func validateDownloadContentRange(value string, r protocol.DownloadRange, planSize int64) error {
-	bad := func() error { return fmt.Errorf("mirror returned invalid Content-Range %q", value) }
+	bad := func() error { return errors.New("mirror returned an invalid Content-Range") }
 	if !strings.HasPrefix(value, "bytes ") {
 		return bad()
 	}
@@ -1304,7 +1304,7 @@ func validateDownloadContentRange(value string, r protocol.DownloadRange, planSi
 		return bad()
 	}
 	if start != r.Offset || end != r.End || start < 0 || end < start {
-		return fmt.Errorf("mirror returned Content-Range %q for bytes=%d-%d", value, r.Offset, r.End)
+		return fmt.Errorf("mirror returned a mismatched Content-Range for bytes=%d-%d", r.Offset, r.End)
 	}
 	totalText := strings.TrimSpace(parts[1])
 	if totalText == "*" {

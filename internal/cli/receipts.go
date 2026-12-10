@@ -97,15 +97,35 @@ func receiptContentRange(value string) (start, end int64) {
 	return start, lastOffset + 1
 }
 
+// receiptCacheStatus keeps only the documented public cache-status enum.
+// Any other response value becomes the "-" placeholder, so an arbitrary or
+// malformed header can never reach the receipt line.
 func receiptCacheStatus(header http.Header) string {
-	return header.Get("cf-cache-status")
+	switch value := strings.ToUpper(strings.TrimSpace(header.Get("cf-cache-status"))); value {
+	case "HIT", "MISS", "BYPASS", "DYNAMIC", "EXPIRED", "REVALIDATED", "STALE", "UPDATING":
+		return value
+	default:
+		return ""
+	}
 }
 
-// receiptPop keeps only the PoP suffix of cf-ray ("<hex>-<POP>").
+// receiptPop keeps only a structurally valid PoP suffix of cf-ray
+// ("<hex>-<POP>"): two to four uppercase ASCII letters. A malformed value
+// yields the same "-" placeholder as a missing header.
 func receiptPop(header http.Header) string {
 	ray := strings.TrimSpace(header.Get("cf-ray"))
-	if i := strings.LastIndexByte(ray, '-'); i >= 0 {
-		return ray[i+1:]
+	i := strings.LastIndexByte(ray, '-')
+	if i < 0 {
+		return ""
 	}
-	return ray
+	suffix := ray[i+1:]
+	if len(suffix) < 2 || len(suffix) > 4 {
+		return ""
+	}
+	for _, r := range suffix {
+		if r < 'A' || r > 'Z' {
+			return ""
+		}
+	}
+	return suffix
 }

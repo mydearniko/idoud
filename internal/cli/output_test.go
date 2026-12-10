@@ -336,7 +336,7 @@ func TestRunDirectoryInputSuggestsArchiveOnOneLine(t *testing.T) {
 }
 
 func TestRunUploadPrepareHTTPErrorDoesNotExposePrivateProviderDetails(t *testing.T) {
-	privateBody := "Discord provider URL https://cdn.discordapp.com/private/webhook bot token idou-master backend internal scheduler"
+	privateBody := "vendor URL https://cdn.vendor.invalid/private/webhook bot token idou-master backend internal scheduler"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/uploads/prepare":

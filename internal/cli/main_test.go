@@ -112,7 +112,7 @@ func TestParseFlagsServerListRejectsEmptyEntry(t *testing.T) {
 func TestParseFlagsIPs(t *testing.T) {
 	opts, _, err := parseFlags([]string{
 		"--ips",
-		"104.16.230.132,104.16.230.133,104.16.230.134",
+		"192.0.2.32,192.0.2.33,192.0.2.34",
 		"file.bin",
 	})
 	requireNoError(t, err, "parseFlags returned error: %v")
@@ -120,13 +120,13 @@ func TestParseFlagsIPs(t *testing.T) {
 	if len(opts.forcedIPs) != 3 {
 		t.Fatalf("len(forcedIPs)=%d, want 3", len(opts.forcedIPs))
 	}
-	if opts.forcedIPs[0] != "104.16.230.132" || opts.forcedIPs[2] != "104.16.230.134" {
+	if opts.forcedIPs[0] != "192.0.2.32" || opts.forcedIPs[2] != "192.0.2.34" {
 		t.Fatalf("forcedIPs=%v, unexpected order/content", opts.forcedIPs)
 	}
 }
 
 func TestParseFlagsIPsRejectsInvalid(t *testing.T) {
-	_, _, err := parseFlags([]string{"--ips", "104.16.1.1,bad-ip", "file.bin"})
+	_, _, err := parseFlags([]string{"--ips", "192.0.2.1,bad-ip", "file.bin"})
 	fatalIf(t, err == nil, "expected parse error for invalid --ips list")
 }
 

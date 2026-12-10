@@ -621,8 +621,9 @@ func (u *uploader) probeUploadRoutes(ctx context.Context, src *sourceFile) {
 			}
 			resp, err := client.Do(req)
 			if err != nil {
-				u.routes.failure(target.rawURL, 0, err)
-				u.logf("route probe failed origin=%s stage=%d err=%v", origin, stage, err)
+				probeErr := redactTransportError("route probe", err)
+				u.routes.failure(target.rawURL, 0, probeErr)
+				u.logf("route probe failed origin=%s stage=%d err=%v", origin, stage, probeErr)
 				return
 			}
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
