@@ -28,6 +28,62 @@ func downloadTestRangeDigest(payload []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// newDownloadPlanFixture starts a loopback server that serves a two-range
+// download plan plus the matching ranged payload. rangeRequests counts payload
+// GETs so callers can prove range scheduling.
+func newDownloadPlanFixture(t *testing.T, payload []byte, fileID, fileName string, rangeRequests *atomic.Int64) *httptest.Server {
+	t.Helper()
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/files/"+fileID+"/download-plan":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"version":        "multi-node-download-v1",
+				"fileId":         fileID,
+				"fileName":       fileName,
+				"size":           len(payload),
+				"chunkSize":      5,
+				"chunkCount":     2,
+				"publicUrl":      server.URL + "/" + fileID + "/" + fileName,
+				"downloadUrl":    server.URL + "/" + fileID + "/" + fileName + "?download=1",
+				"etag":           `"test"`,
+				"acceptRanges":   "bytes",
+				"assignmentMode": "single_mirror",
+				"mirrors": []map[string]any{
+					{
+						"index":         0,
+						"url":           server.URL + "/" + fileID + "/" + fileName + "?download=1",
+						"weight":        1,
+						"maxParallel":   2,
+						"supportsRange": true,
+					},
+				},
+				"ranges": []map[string]any{
+					{"index": 0, "offset": 0, "end": 4, "size": 5, "primaryMirror": 0, "mirrorIndexes": []int{0}},
+					{"index": 1, "offset": 5, "end": len(payload) - 1, "size": len(payload) - 5, "primaryMirror": 0, "mirrorIndexes": []int{0}},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/"+fileID+"/"+fileName:
+			start, end, ok := parseTestRange(r.Header.Get("Range"))
+			if !ok || start < 0 || end >= len(payload) || end < start {
+				http.Error(w, "range required", http.StatusRequestedRangeNotSatisfiable)
+				return
+			}
+			rangeRequests.Add(1)
+			body := payload[start : end+1]
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(body)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	return server
+}
+
 func TestDownloadPlanToFileResumesOnlyMissingRanges(t *testing.T) {
 	payload := []byte("abcdefgh")
 	phaseOne := true
@@ -96,55 +152,7 @@ func TestRunDownloadUsesPlanRanges(t *testing.T) {
 	const fileID = "AbC123"
 	const fileName = "file.bin"
 	var rangeRequests atomic.Int64
-
-	var server *httptest.Server
-	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/files/"+fileID+"/download-plan":
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"version":        "multi-node-download-v1",
-				"fileId":         fileID,
-				"fileName":       fileName,
-				"size":           len(payload),
-				"chunkSize":      5,
-				"chunkCount":     2,
-				"publicUrl":      server.URL + "/" + fileID + "/" + fileName,
-				"downloadUrl":    server.URL + "/" + fileID + "/" + fileName + "?download=1",
-				"etag":           `"test"`,
-				"acceptRanges":   "bytes",
-				"assignmentMode": "single_mirror",
-				"mirrors": []map[string]any{
-					{
-						"index":         0,
-						"url":           server.URL + "/" + fileID + "/" + fileName + "?download=1",
-						"weight":        1,
-						"maxParallel":   2,
-						"supportsRange": true,
-					},
-				},
-				"ranges": []map[string]any{
-					{"index": 0, "offset": 0, "end": 4, "size": 5, "primaryMirror": 0, "mirrorIndexes": []int{0}},
-					{"index": 1, "offset": 5, "end": len(payload) - 1, "size": len(payload) - 5, "primaryMirror": 0, "mirrorIndexes": []int{0}},
-				},
-			})
-		case r.Method == http.MethodGet && r.URL.Path == "/"+fileID+"/"+fileName:
-			start, end, ok := parseTestRange(r.Header.Get("Range"))
-			if !ok || start < 0 || end >= len(payload) || end < start {
-				http.Error(w, "range required", http.StatusRequestedRangeNotSatisfiable)
-				return
-			}
-			rangeRequests.Add(1)
-			body := payload[start : end+1]
-			w.Header().Set("Accept-Ranges", "bytes")
-			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
-			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
-			w.WriteHeader(http.StatusPartialContent)
-			_, _ = w.Write(body)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
+	server := newDownloadPlanFixture(t, payload, fileID, fileName, &rangeRequests)
 	defer server.Close()
 
 	outputPath := filepath.Join(t.TempDir(), "out.bin")
@@ -157,7 +165,7 @@ func TestRunDownloadUsesPlanRanges(t *testing.T) {
 	})
 	failIf(t, exitCode != 0, "Run exitCode=%d stdout=%q stderr=%q", exitCode, stdout, stderr)
 	failIf(t, stdout != outputPath+"\n", "stdout=%q, want output path", stdout)
-	failIf(t, !receiptsOnly(stderr), "stderr=%q, want only transfer receipts", stderr)
+	failIf(t, hasRangeReceipt(stderr), "stderr=%q, want no range receipts", stderr)
 	got, err := os.ReadFile(outputPath)
 	requireNoError(t, err, "ReadFile: %v")
 

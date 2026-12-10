@@ -198,6 +198,13 @@ cat archive.bin | idoud --name archive.bin --progress=plain \
   2>idoud-transfer.log
 ```
 
+Set `IDOUD_RANGE_RECEIPTS=1` to emit one machine-readable `receipt op=PUT`
+or `receipt op=GET` line per upload chunk or download range attempt on stderr.
+It is off by default; when enabled it suppresses only the automatic animated
+progress display, while explicit `--progress=lines` or `--progress=plain`
+output stays line-oriented, and stdout URLs, JSON, and payload bytes are
+unchanged.
+
 Stable JSON error codes are:
 
 - `usage_error`

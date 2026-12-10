@@ -512,6 +512,9 @@ func TestNoProgressOptionDisablesRendererBeforeTTYProbe(t *testing.T) {
 	fatalIf(t, transferProgressEnabled(options{verbose: true}), "verbose mode did not disable interactive progress")
 	fatalIf(t, !transferProgressEnabled(options{debug: true, progressMode: progressModePlain}), "plain progress should remain enabled with debug logs")
 	fatalIf(t, !transferProgressEnabled(options{debug: true, progressMode: progressModeLines}), "line progress should remain enabled with debug logs")
+	fatalIf(t, transferProgressEnabled(options{rangeReceipts: true}), "range receipts did not disable automatic progress")
+	fatalIf(t, !transferProgressEnabled(options{rangeReceipts: true, progressMode: progressModePlain}), "plain progress should remain enabled with range receipts")
+	fatalIf(t, !transferProgressEnabled(options{rangeReceipts: true, progressMode: progressModeLines}), "line progress should remain enabled with range receipts")
 }
 
 func TestUploadProgressParallelReportsUsefulWindow(t *testing.T) {

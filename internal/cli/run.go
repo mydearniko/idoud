@@ -70,6 +70,7 @@ func runTransfer(args []string) int {
 		return 2
 	}
 	out.mode = opts.outputMode
+	opts.rangeReceipts = rangeReceiptsEnabled(os.Getenv(rangeReceiptsEnv))
 	ctx, stopSignals := newInterruptContext()
 	defer stopSignals()
 

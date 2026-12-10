@@ -611,12 +611,14 @@ func (u *uploader) uploadPUTWithTimeout(
 		debugRecordDuration(&dbg.reqBuildNanos, &dbg.reqBuildCount, &dbg.reqBuildMaxNanos, d)
 	}
 
-	// One receipt per completed chunk PUT attempt, success or failure, so the
-	// strict acceptance runner can attribute every byte range to a host and a
-	// CLOCK_MONOTONIC window. Transport failures report status 0.
+	// One receipt per completed chunk PUT attempt, success or failure, when
+	// the IDOUD_RANGE_RECEIPTS=1 opt-in is active, so the strict acceptance
+	// runner can attribute every byte range to a host and a CLOCK_MONOTONIC
+	// window. Transport failures report status 0. Ordinary transfers skip the
+	// timestamp, header formatting and deferred write entirely.
 	var receiptStatus int
 	var receiptHeader http.Header
-	if chunkIndex >= 0 {
+	if chunkIndex >= 0 && u.opts.rangeReceipts {
 		receiptStart := monotonicNowNS()
 		defer func() {
 			end := wroteRequestMono.Load()

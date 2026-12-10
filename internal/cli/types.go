@@ -142,6 +142,7 @@ type options struct {
 	downloadStdoutWindow  int64
 	verbose               bool
 	debug                 bool
+	rangeReceipts         bool
 }
 
 type sourceFile struct {

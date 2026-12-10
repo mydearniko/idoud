@@ -1176,37 +1176,46 @@ func (d *downloader) downloadRangeOnce(ctx context.Context, out io.WriterAt, mir
 	if d.opts.password != "" {
 		req.Header.Set(headerDownloadPassword, d.opts.password)
 	}
-	receiptStart := monotonicNowNS()
 	// One receipt per completed range GET attempt, success or failure, carrying
-	// the status and bytes actually read off the wire.
-	receipt := func(status int, bytes int64, cache, pop string) {
-		emitRangeReceipt(rangeReceipt{
-			op:       "GET",
-			host:     req.URL.Hostname(),
-			start:    r.Offset,
-			end:      r.End + 1,
-			status:   status,
-			bytes:    bytes,
-			cache:    cache,
-			pop:      pop,
-			tStartNS: receiptStart,
-			tEndNS:   monotonicNowNS(),
-			chunk:    int64(r.Index),
-			attempt:  attempt,
-		})
+	// the status and bytes actually read off the wire. Only built for the
+	// IDOUD_RANGE_RECEIPTS=1 opt-in; ordinary transfers never take a timestamp,
+	// format a header or install the defer.
+	var receipt func(status int, bytes int64, cache, pop string)
+	if d.opts.rangeReceipts {
+		receiptStart := monotonicNowNS()
+		receipt = func(status int, bytes int64, cache, pop string) {
+			emitRangeReceipt(rangeReceipt{
+				op:       "GET",
+				host:     req.URL.Hostname(),
+				start:    r.Offset,
+				end:      r.End + 1,
+				status:   status,
+				bytes:    bytes,
+				cache:    cache,
+				pop:      pop,
+				tStartNS: receiptStart,
+				tEndNS:   monotonicNowNS(),
+				chunk:    int64(r.Index),
+				attempt:  attempt,
+			})
+		}
 	}
 	resp, err := d.client.Do(req)
 	if err != nil {
-		receipt(0, 0, "", "")
+		if receipt != nil {
+			receipt(0, 0, "", "")
+		}
 		return "", redactTransportError("download range", err)
 	}
 	defer resp.Body.Close()
 	// Deferred so every exit path below reports the same fields; it runs
 	// before the body is closed.
 	received := int64(0)
-	defer func() {
-		receipt(resp.StatusCode, received, receiptCacheStatus(resp.Header), receiptPop(resp.Header))
-	}()
+	if receipt != nil {
+		defer func() {
+			receipt(resp.StatusCode, received, receiptCacheStatus(resp.Header), receiptPop(resp.Header))
+		}()
+	}
 	if resp.StatusCode != http.StatusPartialContent {
 		// Drain a bounded prefix so the connection can be reused and count it
 		// for the receipt; the bytes are server-controlled and never printed.

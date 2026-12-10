@@ -212,7 +212,7 @@ func resolvedTransferProgressMode(opts options) progressMode {
 	if mode == progressModeLines || mode == progressModePlain || mode == progressModeNone {
 		return mode
 	}
-	if opts.debug || opts.verbose {
+	if opts.debug || opts.verbose || opts.rangeReceipts {
 		return progressModeNone
 	}
 	termName := strings.ToLower(strings.TrimSpace(os.Getenv("TERM")))

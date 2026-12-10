@@ -7,6 +7,16 @@ import (
 	"strings"
 )
 
+// rangeReceiptsEnv is the exact opt-in for per-range text receipts. Ordinary
+// transfers emit none: the lines are a diagnostic stream, not progress.
+const rangeReceiptsEnv = "IDOUD_RANGE_RECEIPTS"
+
+// rangeReceiptsEnabled reports whether the opt-in value enables receipts.
+// Only the literal "1" does; absent, empty, "0" and anything else stay off.
+func rangeReceiptsEnabled(value string) bool {
+	return strings.TrimSpace(value) == "1"
+}
+
 // rangeReceipt is one completed upload-chunk PUT or download-range GET
 // attempt. The runner parses the emitted line, so field order, spelling and
 // units are a stable contract: byte offsets address the source file with an
