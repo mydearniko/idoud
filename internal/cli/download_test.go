@@ -84,6 +84,65 @@ func newDownloadPlanFixture(t *testing.T, payload []byte, fileID, fileName strin
 	return server
 }
 
+func TestDownloadCheckpointQueuePersistsConcurrentCompletions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "resume.json")
+	checkpoint, err := newDownloadCheckpoint(downloadResumeState{Version: 1, Size: 3}, nil)
+	requireNoError(t, err, "build checkpoint")
+	queue := downloadCheckpointQueue{checkpoint: &checkpoint, path: path}
+	first := protocol.DownloadRange{Offset: 0, End: 0, Size: 1}
+	last := protocol.DownloadRange{Offset: 2, End: 2, Size: 1}
+	queue.enqueue(last, downloadTestRangeDigest([]byte("c")))
+	queue.enqueue(first, downloadTestRangeDigest([]byte("a")))
+	requireNoError(t, queue.flush(), "save two queued ranges")
+	state := loadDownloadResumeState(path)
+	if len(state.Completed) != 2 || !state.Completed["0-0"] || !state.Completed["2-2"] ||
+		state.Digests["0-0"] != downloadTestRangeDigest([]byte("a")) || state.Digests["2-2"] != downloadTestRangeDigest([]byte("c")) {
+		t.Fatalf("wrong ranges after shared save: %+v", state)
+	}
+	requireNoError(t, os.Mkdir(path+".tmp", 0o700), "block the next replacement")
+	requireNoError(t, queue.flush(), "already saved range must not need a rewrite")
+	queue.enqueue(protocol.DownloadRange{Offset: 1, End: 1, Size: 1}, downloadTestRangeDigest([]byte("b")))
+	if err := queue.flush(); err == nil || queue.flush() != err {
+		t.Fatal("all workers must observe the failed save")
+	}
+	if got := loadDownloadResumeState(path); len(got.Completed) != 2 || got.Completed["1-1"] {
+		t.Fatalf("failed save changed the previous checkpoint: %+v", got)
+	}
+}
+
+func TestDownloadCheckpointPreservesVerifiedRangesAcrossInterruptions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "resume.part")
+	data := []byte("abcdefghijkl")
+	requireNoError(t, os.WriteFile(path, data, 0o600), "seed part")
+	plan := protocol.DownloadPlan{FileID: "test", ETag: `"quoted,\\\"<tag>"`, Size: int64(len(data))}
+	for i := int64(0); i < plan.Size; i++ {
+		plan.Ranges = append(plan.Ranges, protocol.DownloadRange{Offset: i, End: i, Size: 1})
+	}
+	state := downloadResumeState{Version: 1, FileID: plan.FileID, Size: plan.Size, ETag: plan.ETag}
+	order := []int{9, 0, 10, 1, 8, 3, 11, 7, 2, 4, 5, 6}
+	for _, batch := range [][]int{order[:3], order[3:]} {
+		checkpoint, err := newDownloadCheckpoint(state, plan.Ranges)
+		requireNoError(t, err, "build checkpoint")
+		for _, i := range batch {
+			checkpoint.add(plan.Ranges[i], downloadTestRangeDigest(data[i:i+1]))
+			requireNoError(t, checkpoint.save(path+".json"), "persist range")
+			got := loadDownloadResumeState(path + ".json")
+			requireNoError(t, verifyDownloadCheckpoint(path, plan, &got), "verify interrupted download")
+			if got.Version != 1 || got.FileID != plan.FileID || got.Size != plan.Size || got.ETag != plan.ETag ||
+				len(got.Completed) != len(state.Completed)+1 || !got.Completed[downloadRangeKey(plan.Ranges[i])] {
+				t.Fatalf("bad checkpoint after range %d: %+v", i, got)
+			}
+			state = got
+		}
+	}
+	data[3] ^= 1
+	requireNoError(t, os.WriteFile(path, data, 0o600), "damage one byte")
+	requireNoError(t, verifyDownloadCheckpoint(path, plan, &state), "check damaged part")
+	if len(state.Completed) != len(data)-1 || state.Completed[downloadRangeKey(plan.Ranges[3])] {
+		t.Fatal("expected only the damaged byte to require refetch")
+	}
+}
+
 func TestDownloadPlanToFileResumesOnlyMissingRanges(t *testing.T) {
 	payload := []byte("abcdefgh")
 	phaseOne := true

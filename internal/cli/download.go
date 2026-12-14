@@ -287,7 +287,7 @@ type downloadResumeState struct {
 	FileID    string            `json:"fileID"`
 	Size      int64             `json:"size"`
 	ETag      string            `json:"etag,omitempty"`
-	Completed map[string]bool   `json:"completed"`
+	Completed map[string]bool   `json:"completed,omitempty"`
 	Digests   map[string]string `json:"digests,omitempty"`
 }
 
@@ -621,6 +621,10 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 	if err := saveDownloadResumeState(statePath, state); err != nil {
 		return fmt.Errorf("save download checkpoint: %w", err)
 	}
+	checkpoint, err := newDownloadCheckpoint(state, plan.Ranges)
+	if err != nil {
+		return fmt.Errorf("prepare download checkpoint: %w", err)
+	}
 	d.phaseStats.addCheckpoint(time.Since(checkpointStarted))
 	// Join only after local setup completes. Workers need probe results
 	// before issuing any payload GET, but nothing above this point should
@@ -645,7 +649,7 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	var stateMu sync.Mutex
+	commits := downloadCheckpointQueue{checkpoint: &checkpoint, path: statePath, stats: d.phaseStats}
 	var wg sync.WaitGroup
 	wg.Add(workers)
 	for i := 0; i < workers; i++ {
@@ -661,17 +665,8 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 					}
 					return
 				}
-				stateMu.Lock()
-				state.Completed[downloadRangeKey(r)] = true
-				if state.Digests == nil {
-					state.Digests = make(map[string]string)
-				}
-				state.Digests[downloadRangeKey(r)] = digest
-				checkpointStarted := time.Now()
-				saveErr := saveDownloadResumeState(statePath, state)
-				d.phaseStats.addCheckpoint(time.Since(checkpointStarted))
-				stateMu.Unlock()
-				if saveErr != nil {
+				commits.enqueue(r, digest)
+				if saveErr := commits.flush(); saveErr != nil {
 					select {
 					case errCh <- fmt.Errorf("save download checkpoint: %w", saveErr):
 						cancel()
@@ -836,17 +831,120 @@ func loadDownloadResumeState(path string) downloadResumeState {
 	return state
 }
 
+// Every completed range still gets an atomic v1 JSON checkpoint. Build its
+// two maps in completion order instead of sorting, encoding and reading back
+// thousands of unchanged entries for each range. Only validated, disjoint
+// plan ranges can enter these maps.
+type downloadCheckpoint struct {
+	digests   []byte
+	completed []byte
+}
+
+type downloadCheckpointEntry struct {
+	r      protocol.DownloadRange
+	digest string
+}
+
+// While a replacement is in progress other workers can queue their digests.
+// The next writer persists all queued ranges at once. Every worker still waits
+// for its own range to be saved before taking another job, including on cancel.
+type downloadCheckpointQueue struct {
+	mu      sync.Mutex
+	pending []downloadCheckpointEntry
+
+	writeMu    sync.Mutex
+	checkpoint *downloadCheckpoint
+	path       string
+	stats      *downloadPhaseStats
+	err        error
+}
+
+func (q *downloadCheckpointQueue) enqueue(r protocol.DownloadRange, digest string) {
+	q.mu.Lock()
+	q.pending = append(q.pending, downloadCheckpointEntry{r, digest})
+	q.mu.Unlock()
+}
+
+func (q *downloadCheckpointQueue) flush() error {
+	q.writeMu.Lock()
+	defer q.writeMu.Unlock()
+	if q.err != nil {
+		return q.err
+	}
+	q.mu.Lock()
+	if len(q.pending) == 0 {
+		q.mu.Unlock()
+		return nil // An earlier writer included this worker's range.
+	}
+	started := time.Now()
+	for _, entry := range q.pending {
+		q.checkpoint.add(entry.r, entry.digest)
+	}
+	q.pending = q.pending[:0]
+	q.mu.Unlock()
+	q.err = q.checkpoint.save(q.path)
+	q.stats.addCheckpoint(time.Since(started))
+	return q.err
+}
+
+func newDownloadCheckpoint(state downloadResumeState, ranges []protocol.DownloadRange) (downloadCheckpoint, error) {
+	completed, digests := state.Completed, state.Digests
+	state.Completed, state.Digests = nil, nil
+	header, err := json.Marshal(state)
+	if err != nil {
+		return downloadCheckpoint{}, err
+	}
+	c := downloadCheckpoint{digests: append(header[:len(header)-1], `,"digests":{`...)}
+	if len(completed) != 0 {
+		for _, r := range ranges {
+			key := downloadRangeKey(r)
+			if completed[key] {
+				c.add(r, digests[key])
+			}
+		}
+	}
+	return c, nil
+}
+
+func (c *downloadCheckpoint) add(r protocol.DownloadRange, digest string) {
+	if len(c.completed) != 0 {
+		c.digests = append(c.digests, ',')
+		c.completed = append(c.completed, ',')
+	}
+	// Keys are decimal byte bounds; digests are hex SHA-256, either
+	// calculated on this attempt or already verified against the part.
+	key := downloadRangeKey(r)
+	c.digests = strconv.AppendQuote(c.digests, key)
+	c.digests = append(c.digests, ':')
+	c.digests = strconv.AppendQuote(c.digests, digest)
+	c.completed = strconv.AppendQuote(c.completed, key)
+	c.completed = append(c.completed, ":true"...)
+}
+
+func (c *downloadCheckpoint) save(path string) error {
+	// Reuse the suffix space on the next save, keeping only the growing
+	// prefix. No pending worker retains the serialized image.
+	data := append(c.digests, `},"completed":{`...)
+	data = append(data, c.completed...)
+	data = append(data, '}', '}')
+	c.digests = data[:len(c.digests)]
+	return writeDownloadCheckpoint(path, data)
+}
+
 func saveDownloadResumeState(path string, state downloadResumeState) error {
 	data, err := json.Marshal(state)
 	if err != nil {
 		return err
 	}
-	// A resume that verified every completed range must not rewrite the
-	// checkpoint it just read. Map encoding is deterministic, so an equal
-	// byte image is proof that nothing changed.
+	// The initial verified state can match an existing checkpoint. Every
+	// subsequent worker save necessarily adds a new range.
 	if existing, readErr := os.ReadFile(path); readErr == nil && bytes.Equal(existing, data) {
 		return nil
 	}
+	return writeDownloadCheckpoint(path, data)
+}
+
+func writeDownloadCheckpoint(path string, data []byte) error {
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
@@ -1705,6 +1803,15 @@ func (d *downloader) downloadCandidatesForAttempt(ctx context.Context, plan prot
 			ready = d.orderStdoutCandidates(plan, ready, primaryNode)
 			busy = d.orderStdoutCandidates(plan, busy, primaryNode)
 		} else {
+			// An earlier probe can already have a throughput sample. Give
+			// an idle, unmeasured primary its first range before comparing
+			// speeds, but never jump the queue on a busy or unhealthy route.
+			if len(ready) > 1 && ready[0] == r.PrimaryMirror && tierRank.kind == downloadTierNode {
+				load := d.downloadRoutes.load(routeOriginKey(plan.Mirrors[ready[0]].URL))
+				if load.updates == 0 && load.inFlight == 0 {
+					return append(ready, busy...)
+				}
+			}
 			ready = d.orderDownloadCandidates(plan, ready)
 			busy = d.orderDownloadCandidates(plan, busy)
 		}

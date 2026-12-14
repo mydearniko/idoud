@@ -710,14 +710,22 @@ func (u *uploader) uploadPUTWithTimeout(
 			return "", resp.StatusCode, nil
 		}
 		respReadStarted := time.Now()
-		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
+		bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
 		if d, dbg := time.Since(respReadStarted), u.dbg; dbg != nil {
 			debugRecordDuration(&dbg.respReadNanos, &dbg.respReadCount, &dbg.respReadMaxNanos, d)
 		}
 		if len(bodyBytes) == 0 {
 			return "", resp.StatusCode, nil
 		}
-		return strings.TrimSpace(string(bodyBytes)), resp.StatusCode, nil
+		link := strings.TrimSpace(string(bodyBytes))
+		if finalChunk && setFinalChunkHeader && chunkIndex == 0 && attempt == 0 && readErr == nil &&
+			len(bodyBytes) < maxResponseBodyBytes && (resp.ContentLength < 0 || resp.ContentLength == int64(len(bodyBytes))) {
+			if proof, _ := ctx.Value(uploadReadyProofKey{}).(*uploadReadyProof); proof != nil &&
+				u.confirmsSingleUpload(src, target, req, resp, link) {
+				proof.publicURL = src.preparedPublicURL
+			}
+		}
+		return link, resp.StatusCode, nil
 	}
 
 	respReadStarted := time.Now()
@@ -892,6 +900,40 @@ func (u *uploader) uploadChunkOnce(ctx context.Context, src *sourceFile, chunkIn
 
 func (u *uploader) uploadEmptyOnce(ctx context.Context, src *sourceFile, attempt int) (string, int, error) {
 	return u.uploadPUTWithTimeout(ctx, u.opts.finalChunkTimeout, src, http.NoBody, 0, "", -1, false, false, attempt)
+}
+
+// Scoped to one known-size, single-part upload. Final PUTs are never hedged.
+type uploadReadyProof struct{ publicURL string }
+
+type uploadReadyProofKey struct{}
+
+func (u *uploader) confirmsSingleUpload(src *sourceFile, target uploadRouteTarget, req *http.Request, resp *http.Response, link string) bool {
+	if u.opts.speedtest || u.opts.password != "" || u.opts.downloadLimit > 0 || src.archive || target.master || target.fallback ||
+		!src.knownSize || src.readerAt == nil || src.size <= 0 || src.size > u.opts.chunkSize || req.ContentLength != src.size ||
+		resp.StatusCode != http.StatusOK || resp.Request == nil || resp.Request.URL == nil || resp.Request.Response != nil {
+		return false
+	}
+	// req already contains the scheduled origin (including any numbered
+	// subdomain rewrite). Never accept the receipt from a redirect.
+	if resp.Request.URL.String() != req.URL.String() {
+		return false
+	}
+	id := extractShortIDFromURL(src.preparedPublicURL)
+	values := resp.Header.Values(headerUploadReady)
+	if id == "" || len(values) != 1 || values[0] != id+":"+strconv.FormatInt(src.size, 10) || extractShortIDFromURL(target.rawURL) != id {
+		return false
+	}
+	// Nodes may return their primary URL even when the PUT used an alias.
+	// The public link returned to the user is always the master's original.
+	if link == src.preparedPublicURL || link == target.rawURL {
+		return true
+	}
+	for _, route := range src.uploadRouteTargets {
+		if route.nodeID != "" && route.nodeID == target.nodeID && route.rawURL == link {
+			return true
+		}
+	}
+	return false
 }
 
 func buildContentRange(start, endExclusive int64) string {

@@ -25,6 +25,35 @@ func newJoiningRouteProbeUploader() (*uploader, chan struct{}, chan struct{}) {
 	return u, releaseJoining, joiningDone
 }
 
+func TestSinglePartFileStartsWithScheduledPUTAndRetriesOnSibling(t *testing.T) {
+	u, src := aliasPlan(t, []int{1, 0})
+	data := []byte("one part")
+	src.readerAt = bytes.NewReader(data)
+	src.knownSize = true
+	src.size = int64(len(data))
+	requests := make(chan string, len(src.uploadRouteTargets)+2)
+	u.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		requests <- r.Method + " " + r.URL.Host
+		status := http.StatusOK
+		if r.Method == http.MethodPut && r.URL.Host == "b.example" {
+			status = http.StatusServiceUnavailable
+		}
+		return &http.Response{StatusCode: status, Body: http.NoBody}, nil
+	})}
+	ctx := context.Background()
+	u.warmConnections(ctx, src, 0)
+	if _, status, err := u.uploadChunkOnce(ctx, src, 0, true, 0); err == nil || status != http.StatusServiceUnavailable {
+		t.Fatalf("first PUT status=%d err=%v", status, err)
+	}
+	_, _, err := u.uploadChunkOnce(ctx, src, 0, true, 1)
+	requireNoError(t, err, "retry on sibling")
+	for _, want := range []string{"PUT b.example", "PUT b1.example"} {
+		if got := <-requests; got != want {
+			t.Fatalf("got %s, want %s", got, want)
+		}
+	}
+}
+
 func TestRouteProbeSinglePartUsesOnlyInitialWaveOfScheduledNode(t *testing.T) {
 	u, src := aliasPlan(t, []int{1, 0})
 	src.knownSize = true

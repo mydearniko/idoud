@@ -293,6 +293,50 @@ func TestDownloadCheckpointSetupDoesNotWaitForRouteProbe(t *testing.T) {
 	}
 }
 
+func TestDownloadFileUsesNewlyHealthyPrimaryWithoutHoldingOtherRanges(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	var hosts []string
+	d := &downloader{opts: options{parallel: 2, requestTimeout: time.Second}}
+	d.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		start, end, ok := parseTestRange(req.Header.Get("Range"))
+		if !ok || start != end || start < 0 || start > 1 {
+			return nil, fmt.Errorf("unexpected range")
+		}
+		hosts = append(hosts, req.URL.Host)
+		return &http.Response{StatusCode: http.StatusPartialContent, ContentLength: 1,
+			Header: http.Header{"Content-Range": []string{fmt.Sprintf("bytes %d-%d/2", start, end)}},
+			Body:   io.NopCloser(strings.NewReader("ab"[start : end+1]))}, nil
+	})}
+	plan := protocol.DownloadPlan{FileID: "pair", FileName: "pair.bin", Size: 2}
+	for i, host := range []string{"first.example", "second.example"} {
+		plan.Mirrors = append(plan.Mirrors, protocol.DownloadMirror{Index: i, NodeID: host,
+			URL: "https://" + host + "/file", MaxParallel: 2, SupportsRange: true})
+		plan.Ranges = append(plan.Ranges, protocol.DownloadRange{Index: i, Offset: int64(i),
+			End: int64(i), Size: 1, PrimaryMirror: 1, MirrorIndexes: []int{0, 1}})
+	}
+	out, err := os.Create(filepath.Join(t.TempDir(), plan.FileName))
+	requireNoError(t, err, "create file")
+	defer out.Close()
+	d.ensureRouteState()
+	peer := routeOriginKey(plan.Mirrors[1].URL)
+	pending := d.routes.probing(peer, time.Now().Add(routeProbeTimeout))
+	probes := map[string]chan struct{}{peer: make(chan struct{})}
+	_, err = d.downloadRangeWithRetry(ctx, out, plan, plan.Ranges[0], probes)
+	requireNoError(t, err, "use available node while primary is probing")
+	// Give the first origin a real throughput advantage over the cold estimate.
+	d.downloadRoutes.record(routeOriginKey(plan.Mirrors[0].URL), 10<<20, time.Second, true)
+	d.routes.probeSuccess(peer, pending)
+	close(probes[peer])
+	_, err = d.downloadRangeWithRetry(ctx, out, plan, plan.Ranges[1], probes)
+	requireNoError(t, err, "use newly verified primary")
+	got, err := os.ReadFile(out.Name())
+	requireNoError(t, err, "read saved file")
+	if string(got) != "ab" || strings.Join(hosts, ",") != "first.example,second.example" {
+		t.Fatalf("saved %q via %v", got, hosts)
+	}
+}
+
 func TestDownloadJoinUsesStandbyHealthWhenGraceElapsedDuringSetup(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()

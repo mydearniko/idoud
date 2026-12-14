@@ -69,6 +69,7 @@ const (
 	headerUploadDownloadLimit  = "X-Upload-Download-Limit"
 	headerUploadSpeedtest      = "X-Upload-Speedtest"
 	headerUploadPlan           = "X-Upload-Plan"
+	headerUploadReady          = "X-Idoud-Upload-Ready"
 	headerDownloadPassword     = "X-Download-Password"
 	headerContentType          = "Content-Type"
 	headerCacheControl         = "Cache-Control"

@@ -548,12 +548,18 @@ func (u *uploader) upload(ctx context.Context, src *sourceFile) (finalURL string
 	}
 
 	lastChunk := totalChunks - 1
+	var proof uploadReadyProof
+	if totalChunks == 1 {
+		ctx = context.WithValue(ctx, uploadReadyProofKey{}, &proof)
+	}
 	if err := u.uploadKnownFileChunks(ctx, src, lastChunk, urls); err != nil {
 		return "", err
 	}
 
 	finalURL = urls.get()
-	if err := u.finalizeIfNeeded(ctx, finalURL); err != nil {
+	if proof.publicURL != "" && proof.publicURL == finalURL {
+		strictMarkReady()
+	} else if err := u.finalizeIfNeeded(ctx, finalURL); err != nil {
 		return "", err
 	}
 	u.logf("upload complete url=%s", finalURL)

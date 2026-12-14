@@ -335,6 +335,17 @@ func (u *uploader) warmConnections(ctx context.Context, src *sourceFile, count i
 	if src == nil || !uploadHasPendingPayload(u, src) {
 		return
 	}
+	// A single replayable PUT can establish its own connection. Waiting for
+	// a health response first costs a round trip without warming later parts.
+	// Keep the probe for streams and plans without a same-node retry route.
+	if u != nil && u.aliasPlan && u.subdomains == nil && src.readerAt != nil &&
+		src.knownSize && src.size > 0 && src.size <= u.opts.chunkSize {
+		primary := src.uploadRouteTargets
+		preferred := scheduledUploadRouteIndex(src, len(primary), 0)
+		if len(scheduledUploadCandidates(src, primary, preferred)) > 1 {
+			return
+		}
+	}
 	// Route probes already establish and retain one reusable connection to each
 	// direct upload origin. Additional direct-route health requests made startup
 	// a full barrier without adding useful capacity: the real PUTs can open the
