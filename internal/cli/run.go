@@ -143,11 +143,6 @@ func runTransfer(args []string) int {
 			seen: make(map[string]struct{}),
 		},
 	}
-	streamingInput := src.stream != nil && src.readerAt == nil
-	bodyConcurrency := effectiveUploadBodyConcurrency(opts.parallel, opts.uploadBodyConcurrency, streamingInput)
-	if bodyConcurrency > 0 && bodyConcurrency < opts.parallel {
-		u.uploadBodies = make(chan struct{}, bodyConcurrency)
-	}
 	if len(chunkClients) > 0 {
 		u.chunkBodyLanes = make(chan int, len(chunkClients))
 		for i := range chunkClients {

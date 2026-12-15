@@ -438,14 +438,6 @@ func (u *uploader) uploadPUTWithTimeout(
 	}
 	u.routeLimits.configure([]uploadRouteTarget{target})
 	var uploadBodyLease *uploadBodyLease
-	if u.ui != nil && body != nil && body != http.NoBody && contentLength > 0 {
-		body = &transferBodyProgressReader{
-			reader:        body,
-			ui:            u.ui,
-			chunkIndex:    chunkIndex,
-			contentLength: contentLength,
-		}
-	}
 	var wroteRequestAt atomic.Int64
 	var wroteRequestMono atomic.Int64
 	var wroteHeadersAt atomic.Int64
@@ -511,13 +503,15 @@ func (u *uploader) uploadPUTWithTimeout(
 				wroteHeadersAt.CompareAndSwap(0, time.Now().UnixNano())
 			},
 			WroteRequest: func(info httptrace.WroteRequestInfo) {
+				var elapsed time.Duration
 				if info.Err == nil {
 					now := time.Now()
 					if wroteRequestAt.CompareAndSwap(0, now.UnixNano()) {
 						wroteRequestMono.CompareAndSwap(0, monotonicNowNS())
 						if startedAt := wroteHeadersAt.Load(); startedAt > 0 && contentLength > 0 {
-							if d, dbg := now.Sub(time.Unix(0, startedAt)), u.dbg; dbg != nil {
-								debugRecordDuration(&dbg.bodySendNanos, &dbg.bodySendCount, &dbg.bodySendMaxNanos, d)
+							elapsed = now.Sub(time.Unix(0, startedAt))
+							if dbg := u.dbg; dbg != nil {
+								debugRecordDuration(&dbg.bodySendNanos, &dbg.bodySendCount, &dbg.bodySendMaxNanos, elapsed)
 							}
 						}
 						if u.ui != nil {
@@ -525,7 +519,10 @@ func (u *uploader) uploadPUTWithTimeout(
 						}
 					}
 				}
-				uploadBodyLease.releaseWritten()
+				if contentLength != u.opts.chunkSize {
+					elapsed = 0
+				}
+				uploadBodyLease.finishWrite(elapsed)
 			},
 		})
 	}
@@ -570,10 +567,26 @@ func (u *uploader) uploadPUTWithTimeout(
 	}
 	// Scheduler and cooldown waits are complete. Start the network deadline only
 	// now so Retry-After never consumes it before request construction/dispatch.
+	slowLink := contentLength > 0 && (uploadBodyLease.writers == 1 || u.opts.uploadBodyConcurrency == 1)
+	parent := ctx
+	var progress *uploadIdleTimer
 	if requestTimeout > 0 {
-		requestCtx, cancel := context.WithTimeout(ctx, requestTimeout)
+		explicit := u.opts.requestTimeoutSet
+		if finalChunk {
+			explicit = u.opts.finalChunkTimeoutSet
+		}
+		var cancel context.CancelFunc
+		ctx, cancel, progress = uploadRequestContext(ctx, requestTimeout, slowLink && !explicit)
 		defer cancel()
-		ctx = requestCtx
+	}
+	if (u.ui != nil || progress != nil) && body != nil && body != http.NoBody && contentLength > 0 {
+		body = &transferBodyProgressReader{
+			reader:        body,
+			ui:            u.ui,
+			chunkIndex:    chunkIndex,
+			contentLength: contentLength,
+			progress:      progress,
+		}
 	}
 	buildStarted := time.Now()
 	req, err := u.newUploadPUTRequest(ctx, body, target)
@@ -586,6 +599,9 @@ func (u *uploader) uploadPUTWithTimeout(
 	req.ContentLength = contentLength
 	req.Header.Set(headerContentType, contentTypeOctetStream)
 	req.Header.Set(headerUploadKey, u.opts.uploadKey)
+	if slowLink {
+		req.Header.Set(headerUploadSlowLink, "1")
+	}
 	if contentRange != "" {
 		req.Header.Set("Content-Range", contentRange)
 	}
@@ -656,6 +672,15 @@ func (u *uploader) uploadPUTWithTimeout(
 	if resp != nil {
 		receiptStatus = resp.StatusCode
 		receiptHeader = resp.Header
+	}
+	// The progress timer cancels only this attempt. Preserve the timeout
+	// classification for retry routing, but don't treat a canceled upload
+	// or a losing speculative request as congestion on the shared uplink.
+	if progress != nil && ctx.Err() == context.Canceled && parent.Err() == nil && errors.Is(err, context.Canceled) {
+		err = context.DeadlineExceeded
+	}
+	if (err != nil || receiptStatus >= 400) && parent.Err() == nil {
+		u.bodyWindow.failed(receiptStatus)
 	}
 	if d, dbg := responseAt.Sub(httpStarted), u.dbg; dbg != nil {
 		debugRecordDuration(&dbg.httpNanos, &dbg.httpCount, &dbg.httpMaxNanos, d)
@@ -777,10 +802,14 @@ type transferBodyProgressReader struct {
 	contentLength int64
 	readBytes     int64
 	tracker       *atomic.Int64
+	progress      *uploadIdleTimer
 }
 
 func (r *transferBodyProgressReader) Read(p []byte) (int, error) {
 	n, err := r.reader.Read(p)
+	if n > 0 && r.progress != nil {
+		r.progress.touch()
+	}
 	if n > 0 && r.ui != nil {
 		r.readBytes += int64(n)
 		if r.tracker == nil {
@@ -793,16 +822,26 @@ func (r *transferBodyProgressReader) Read(p []byte) (int, error) {
 
 type uploadBodyLease struct {
 	writeOnce      sync.Once
+	window         *uploadBodyWindow
+	epoch          int
+	writers        int
 	uploadBodyGate chan struct{}
 	connectionPool chan int
 	connectionLane int
 }
 
 func (l *uploadBodyLease) releaseWritten() {
+	l.finishWrite(0)
+}
+
+func (l *uploadBodyLease) finishWrite(elapsed time.Duration) {
 	if l == nil {
 		return
 	}
 	l.writeOnce.Do(func() {
+		if l.window != nil {
+			l.window.release(l.epoch, elapsed)
+		}
 		if l.uploadBodyGate != nil {
 			<-l.uploadBodyGate
 		}
@@ -833,11 +872,17 @@ func (u *uploader) acquireUploadBody(ctx context.Context, chunkIndex int64) (*up
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if u.bodyWindow != nil {
+		if err := u.bodyWindow.acquire(ctx, lease); err != nil {
+			return nil, err
+		}
+	}
 	if u.chunkBodyLanes != nil {
 		lease.connectionPool = u.chunkBodyLanes
 		select {
 		case lease.connectionLane = <-lease.connectionPool:
 		case <-ctx.Done():
+			lease.releaseRequest()
 			return nil, ctx.Err()
 		}
 	}

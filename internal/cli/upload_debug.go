@@ -503,6 +503,7 @@ func (u *uploader) upload(ctx context.Context, src *sourceFile) (finalURL string
 		return "", err
 	}
 	u.logf("upload stage=prepare status=ok duration=%s", time.Since(prepareStarted))
+	u.configureUploadBodies(src)
 	u.configureUploadProgress(src)
 	parallel := u.effectiveUploadParallel()
 

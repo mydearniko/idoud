@@ -65,6 +65,7 @@ const (
 	headerUploadKey            = "X-Upload-Key"
 	headerUploadFinalChunk     = "X-Upload-Final"
 	headerUploadWaitStored     = "X-Upload-Wait-Stored"
+	headerUploadSlowLink       = "X-Idoud-Upload-Slow-Link"
 	headerUploadPassword       = "X-Upload-Password"
 	headerUploadDownloadLimit  = "X-Upload-Download-Limit"
 	headerUploadSpeedtest      = "X-Upload-Speedtest"
@@ -120,6 +121,8 @@ type options struct {
 	hedgeDelay            time.Duration
 	requestTimeout        time.Duration
 	finalChunkTimeout     time.Duration
+	requestTimeoutSet     bool
+	finalChunkTimeoutSet  bool
 	finalizeRecover       time.Duration
 	finalizeTimeout       time.Duration
 	finalizePollInterval  time.Duration
@@ -262,6 +265,7 @@ type uploader struct {
 	client          *http.Client
 	chunkClients    []*http.Client
 	uploadBodies    chan struct{}
+	bodyWindow      *uploadBodyWindow
 	chunkBodyLanes  chan int
 	dbg             *uploadDebugStats
 	ui              *transferUI

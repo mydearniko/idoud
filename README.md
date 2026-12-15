@@ -90,9 +90,10 @@ its existing `--verbose` meaning.
 - Normal-file uploads keep a small local resume token. Re-running the same
   command reuses the existing upload and skips chunks already stored by the
   provider.
-- Large/high-latency uploads separate active request-body writes from requests
-  waiting for server confirmation, preventing slow connections from creating a
-  long completion tail.
+- Uploads start with one part at a time. Fast writes open more lanes; slow
+  writes or retries reduce them. Waiting for storage confirmation doesn't
+  occupy a writer. `-p` sets the ceiling; `-b` sets a fixed writer limit
+  instead of adapting. For a very unstable connection, try `idoud -b 1 -z .`.
 - Downloads fetch independent byte ranges from the plan's mirrors and write
   directly to a persistent `.idoud.part` file. Re-running the command skips
   verified ranges and atomically promotes the file when complete.
@@ -100,19 +101,16 @@ its existing `--verbose` meaning.
   with no payload files or checkpoint. It cannot be combined with `--output`,
   `--json`, or `--resume-timeout`. Progress and errors go to stderr. On failure
   stdout may already contain a prefix; check the command's exit status.
-- Transfers retry interruptions for 24 hours by default; individual CLI chunk
-  requests allow two minutes for durable provider confirmation. Change these
-  windows with `--resume-timeout` and `--request-timeout`.
+- Transfers retry interruptions for 24 hours by default (`--resume-timeout`).
+  Upload requests normally have two minutes, or 95 seconds for the final
+  part. With one writer, continued progress can extend the default deadline
+  by up to ten minutes. Older servers and proxies may time out sooner.
+  `--request-timeout` and `--final-request-timeout` set fixed deadlines.
 - Standard-input and `-z` uploads keep complete retryable chunks in RAM only.
-  Their data window starts at up to 64 requests on machines with ample
-  headroom, allocates buffers lazily, and grows after real confirmations when
-  the source, route plan, and live host/container memory permit it. Before the
-  unknown stream has produced multiple parts, connection warmup opens one
-  initial payload lane while active routes race in parallel; slow route probes
-  rejoin in the background instead of blocking that first healthy route. The
-  remaining lanes open concurrently as useful parts materialize. A 256 MiB cap
-  resolves to the established 24-request window;
-  smaller machines automatically use a still smaller bounded window.
+  In automatic mode they start with up to four parts plus one for lookahead.
+  The window grows with upload speed and storage confirmations, within the
+  route and memory limits. With 10 MiB parts, `-M 256MiB` allows up to 24
+  requests plus lookahead. Slow route probes can finish in the background.
   `-M`/`--stream-memory` sets an explicit cap.
 - Piped stdin is an automatic upload input, so `producer | idoud` needs no
   stdin flag or filename. When the name is automatic—or `-n`/`--name` is

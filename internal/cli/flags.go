@@ -58,6 +58,10 @@ func parseFlagsWithAutomaticStdin(args []string, automaticStdin bool) (options, 
 			opts.chunkSizeExplicit = true
 		case "parallel", "p":
 			opts.parallelExplicit = true
+		case "request-timeout", "t":
+			opts.requestTimeoutSet = true
+		case "final-request-timeout", "F":
+			opts.finalChunkTimeoutSet = true
 		case "upload-key", "k":
 			opts.uploadKeyExplicit = true
 		case "progress", "g":
@@ -392,7 +396,7 @@ func registerFlags(fs *flag.FlagSet, opts *options, chunkSizeRaw, stdinSizeRaw, 
 		return nil
 	})
 	fs.IntVar(&opts.http2Connections, "H", 0, "alias for --http2-connections")
-	fs.IntVar(&opts.uploadBodyConcurrency, "upload-body-concurrency", 0, "maximum concurrently written chunk bodies (0 auto-caps large uploads)")
+	fs.IntVar(&opts.uploadBodyConcurrency, "upload-body-concurrency", 0, "maximum concurrently written chunk bodies (0 adapts to upload speed)")
 	fs.IntVar(&opts.uploadBodyConcurrency, "b", 0, "alias for --upload-body-concurrency")
 	fs.IntVar(&opts.uploadRampRPS, "upload-ramp-rps", 0, "pace new requests after half the initial burst confirms (0 disables)")
 	fs.IntVar(&opts.uploadRampBurst, "upload-ramp-burst", 0, "initial chunk request burst when upload pacing is enabled")
@@ -568,7 +572,7 @@ ADVANCED
   -M, --stream-memory SIZE   Maximum stdin/archive buffer RAM (default auto)
   -H, --http2-connections N  Fixed HTTP/2 connection pool (0 disables)
   -b, --upload-body-concurrency N
-                             Maximum concurrent request bodies (0 auto)
+                             Concurrent request bodies (0 adapts to upload speed)
       --upload-ramp-rps N    Pace starts after the initial request burst
       --upload-ramp-burst N  Initial requests before pacing begins
   -e, --hedge-delay TIME     Delay before a speculative retry (0 disables)

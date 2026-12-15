@@ -180,7 +180,7 @@ func newAdaptiveStreamController(u *uploader, workers int, chunkSize int64) *ada
 	if allowed > workers {
 		allowed = workers
 	}
-	initial := defaultStreamInitialParallel
+	initial := u.streamRequestLimit(defaultStreamInitialParallel)
 	if initial > allowed {
 		initial = allowed
 	}
@@ -235,6 +235,12 @@ func (c *adaptiveStreamController) finishChunk(size int64, started time.Time, su
 	if c.inFlight > 0 {
 		c.inFlight--
 	}
+	limit := c.u.streamRequestLimit(c.maxActive)
+	if limit < c.activeTarget {
+		c.activeTarget = limit
+		c.pool.setTarget(limit + 1)
+		c.resetEpochLocked(now)
+	}
 	if !success {
 		c.decreaseLocked(0, now)
 		c.mu.Unlock()
@@ -244,13 +250,7 @@ func (c *adaptiveStreamController) finishChunk(size int64, started time.Time, su
 	c.completedBytes += size
 	c.totalRTT += duration
 
-	threshold := c.activeTarget / 8
-	if threshold < 4 {
-		threshold = 4
-	}
-	if threshold > 12 {
-		threshold = 12
-	}
+	threshold := min(12, max(1, c.activeTarget/8))
 	if c.completed < threshold {
 		c.mu.Unlock()
 		return
@@ -269,7 +269,7 @@ func (c *adaptiveStreamController) finishChunk(size int64, started time.Time, su
 		avgRTT = c.totalRTT / time.Duration(c.completed)
 	}
 	c.resetEpochLocked(now)
-	if !saturated || current >= c.maxActive {
+	if !saturated || current >= limit {
 		c.mu.Unlock()
 		return
 	}
@@ -277,9 +277,7 @@ func (c *adaptiveStreamController) finishChunk(size int64, started time.Time, su
 	_, allocated := c.pool.stats()
 	ownedBytes := int64(allocated) * c.chunkSize
 	allowed := c.u.streamBufferCountLimit(c.maxActive, ownedBytes) - 1
-	if allowed > c.maxActive {
-		allowed = c.maxActive
-	}
+	allowed = min(allowed, limit)
 	if allowed <= current {
 		c.mu.Unlock()
 		return
@@ -313,7 +311,7 @@ func (c *adaptiveStreamController) resetEpochLocked(now time.Time) {
 }
 
 func (c *adaptiveStreamController) observeRetry(status int) {
-	if c == nil || (status > 0 && status < 429) || (status > 429 && status < 500) {
+	if c == nil || (status > 0 && status != 408 && status < 429) || (status > 429 && status < 500) {
 		return
 	}
 	now := time.Now()
@@ -328,9 +326,10 @@ func (c *adaptiveStreamController) decreaseLocked(status int, now time.Time) {
 	}
 	current := c.activeTarget
 	next := current * 3 / 4
-	if status == 429 {
+	if status == 429 || status == 408 {
 		next = current / 2
 	}
+	next = min(next, c.u.streamRequestLimit(c.maxActive))
 	if next < c.floorActive {
 		next = c.floorActive
 	}
