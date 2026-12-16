@@ -1,10 +1,10 @@
 # idoud CLI
 
-Small, static command-line client for uploading to and downloading from idoud.
+Small command-line client for uploading to and downloading from idoud.
 
 ## Install
 
-Linux and macOS:
+Linux, macOS and Android (Termux):
 
 ```bash
 curl -fsSL https://idoud.cc/s | sh
@@ -13,6 +13,12 @@ curl -fsSL https://idoud.cc/s | sh
 This is a short redirect to this repository's canonical `install.sh`. Run the
 same command again at any time to install the newest GitHub release, including
 when the installed CLI is too old to update itself.
+
+In Termux, run the installer in a regular Termux shell. It selects the native
+Android build for your Termux architecture and installs it in `$PREFIX/bin`.
+If `idoud -z` stalls at `preparing plan` with an older Linux build, rerun the
+installer once. After that, `idoud --update` selects Android releases. No root,
+`proot`, or changes to DNS or certificate settings are needed.
 
 Windows PowerShell:
 
@@ -102,6 +108,7 @@ its existing `--verbose` meaning.
   `--json`, or `--resume-timeout`. Progress and errors go to stderr. On failure
   stdout may already contain a prefix; check the command's exit status.
 - Transfers retry interruptions for 24 hours by default (`--resume-timeout`).
+  Upload preparation stops immediately if the server certificate cannot be verified.
   Upload requests normally have two minutes, or 95 seconds for the final
   part. With one writer, continued progress can extend the default deadline
   by up to ten minutes. Older servers and proxies may time out sooner.
@@ -227,3 +234,4 @@ go vet ./...
 Releases are built by GoReleaser from `.goreleaser.yml` with `-trimpath`,
 `-s -w`, and the tag stamped into `main.version`. Each release publishes raw
 per-platform binaries plus `checksums.txt`.
+For Android builds, put the Android NDK's LLVM `bin` directory on `PATH`.

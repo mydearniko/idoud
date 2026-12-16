@@ -31,6 +31,9 @@ jobs:
       - name: Run tests
         run: go test ./...
 
+      - name: Use the runner's Android NDK
+        run: echo "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
+
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v6
         with:

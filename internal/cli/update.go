@@ -389,6 +389,8 @@ func retryableUpdateStatus(status int) bool {
 func updateAssetName(goos, goarch string) (string, error) {
 	supported := false
 	switch goos {
+	case "android":
+		supported = goarch == "arm64" || goarch == "arm" || goarch == "amd64" || goarch == "386"
 	case "linux":
 		supported = goarch == "amd64" || goarch == "arm64" || goarch == "arm"
 	case "darwin":

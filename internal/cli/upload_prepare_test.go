@@ -3,6 +3,8 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -282,6 +284,23 @@ func TestPrepareUploadKeepsExplicitCompletedTargetStrict(t *testing.T) {
 	fatalIf(t, err == nil, "prepareUpload succeeded")
 	failIf(t, requests != 1, "prepare requests=%d, want 1", requests)
 	failIf(t, !strings.Contains(err.Error(), "http status 400: "+uploadPrepareTargetAlreadyExists), "error=%q, want public server explanation", err)
+}
+
+func TestPrepareUploadRejectsUntrustedCertificateWithoutRetry(t *testing.T) {
+	base, err := url.Parse("https://example.invalid")
+	requireNoError(t, err, "")
+	requests := 0
+	u := &uploader{
+		opts: options{serverBase: base, requestTimeout: time.Second, resumeTimeout: time.Second, retries: 6},
+		client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			requests++
+			return nil, &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{Cert: &x509.Certificate{}}}
+		})},
+	}
+	err = u.prepareUpload(context.Background(), &sourceFile{uploadName: "home.tar.lz4"})
+	fatalIf(t, err == nil, "prepareUpload accepted an untrusted certificate")
+	failIf(t, requests != 1, "prepare requests=%d, want 1", requests)
+	failIf(t, err.Error() != "upload prepare failed: tls certificate verification failed", "unexpected error: %v", err)
 }
 
 func TestPrepareUploadDoesNotRetryPermanentFailure(t *testing.T) {

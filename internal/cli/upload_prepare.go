@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -113,7 +114,9 @@ func retryablePrepareFailure(ctx context.Context, err *requestError) bool {
 		return false
 	}
 	if err.cause != nil {
-		return ctx == nil || ctx.Err() == nil
+		// A retry cannot repair the certificate chain or the local trust store.
+		var certErr *tls.CertificateVerificationError
+		return (ctx == nil || ctx.Err() == nil) && !errors.As(err.cause, &certErr)
 	}
 	switch err.status {
 	case http.StatusRequestTimeout, http.StatusTooEarly, http.StatusTooManyRequests,
@@ -158,7 +161,7 @@ func (u *uploader) prepareUploadOnce(ctx context.Context, src *sourceFile) error
 
 	resp, err := u.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("upload prepare failed: %w", &requestError{cause: redactTransportError("upload prepare", err)})
+		return &requestError{cause: redactTransportError("upload prepare", err)}
 	}
 	defer resp.Body.Close()
 

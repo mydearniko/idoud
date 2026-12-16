@@ -23,6 +23,25 @@ builds:
     ldflags:
       - -s -w -X main.version={{.Version}}
 
+  # Termux needs Android's resolver and certificate store, not Linux's /etc.
+  - id: android
+    main: .
+    binary: idoud
+    goos: [android]
+    goarch: [arm64, arm, amd64, "386"]
+    goarm: ["7"]
+    env:
+      - CGO_ENABLED=1
+      - >-
+        CC={{ if eq .Arch "arm64" }}aarch64-linux-android24-clang
+        {{- else if eq .Arch "arm" }}armv7a-linux-androideabi24-clang
+        {{- else if eq .Arch "amd64" }}x86_64-linux-android24-clang
+        {{- else }}i686-linux-android24-clang{{ end }}
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{.Version}} -extldflags=-Wl,-z,max-page-size=16384
+
   - id: darwin
     main: .
     binary: idoud

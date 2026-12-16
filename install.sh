@@ -3,7 +3,6 @@ set -eu
 
 REPO="${IDOUD_REPO:-mydearniko/idoud}"
 BIN_NAME="${IDOUD_BIN_NAME:-idoud}"
-INSTALL_DIR="${IDOUD_INSTALL_DIR:-/usr/local/bin}"
 
 log() {
   printf "%s\n" "$*"
@@ -16,16 +15,27 @@ fail() {
 
 detect_os() {
   case "$(uname -s)" in
-    Linux) echo "linux" ;;
+    Linux)
+      if [ -n "${PREFIX:-}" ] && { [ -n "${TERMUX_VERSION:-}" ] || [ "$PREFIX" = /data/data/com.termux/files/usr ]; }; then
+        echo "android"
+      else
+        echo "linux"
+      fi
+      ;;
     Darwin) echo "darwin" ;;
     *) fail "unsupported OS: $(uname -s)" ;;
   esac
 }
 
 detect_arch() {
-  case "$(uname -m)" in
+  machine=$(uname -m)
+  # A 32-bit Termux userspace can run on a 64-bit Android kernel.
+  if [ "$OS" = android ] && command -v dpkg >/dev/null 2>&1; then
+    machine=$(dpkg --print-architecture)
+  fi
+  case "$machine" in
     x86_64|amd64) echo "amd64" ;;
-    i386|i686) echo "i386" ;;
+    i386|i686) if [ "$OS" = android ]; then echo "386"; else echo "i386"; fi ;;
     aarch64|arm64) echo "arm64" ;;
     armv5*|armv6*|armv7*|arm) echo "arm" ;;
     ppc64le|powerpc64le) echo "ppc64le" ;;
@@ -37,7 +47,7 @@ detect_arch() {
     mipsle) echo "mipsle" ;;
     mips) echo "mips" ;;
     loong64|loongarch64) echo "loong64" ;;
-    *) fail "unsupported architecture: $(uname -m)" ;;
+    *) fail "unsupported architecture: $machine" ;;
   esac
 }
 
@@ -70,6 +80,11 @@ install_binary() {
 
 OS="$(detect_os)"
 ARCH="$(detect_arch)"
+if [ "$OS" = android ]; then
+  INSTALL_DIR="${IDOUD_INSTALL_DIR:-$PREFIX/bin}"
+else
+  INSTALL_DIR="${IDOUD_INSTALL_DIR:-/usr/local/bin}"
+fi
 
 ASSET_CANDIDATES="${BIN_NAME}_${OS}_${ARCH}"
 case "$ARCH" in

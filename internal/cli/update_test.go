@@ -49,6 +49,10 @@ func TestUpdateAssetName(t *testing.T) {
 		want   string
 	}{
 		{goos: "linux", goarch: "amd64", want: "idoud_linux_amd64"},
+		{goos: "android", goarch: "arm64", want: "idoud_android_arm64"},
+		{goos: "android", goarch: "arm", want: "idoud_android_arm"},
+		{goos: "android", goarch: "amd64", want: "idoud_android_amd64"},
+		{goos: "android", goarch: "386", want: "idoud_android_386"},
 		{goos: "linux", goarch: "arm64", want: "idoud_linux_arm64"},
 		{goos: "linux", goarch: "arm", want: "idoud_linux_arm"},
 		{goos: "darwin", goarch: "amd64", want: "idoud_darwin_amd64"},
