@@ -30,6 +30,29 @@ func (b stdoutRangeBuffer) WriteAt(p []byte, off int64) (int, error) {
 	return n, nil
 }
 
+// The worker owns this slot until framing and trailers have been checked.
+// Unlike io.ReadFull, preserve a transport error accompanying the last byte.
+func (b stdoutRangeBuffer) readFrom(src io.Reader, progress func(int)) (int64, error) {
+	var total int64
+	for len(b.data) > 0 {
+		n, err := src.Read(b.data)
+		if n > 0 {
+			b.data = b.data[n:]
+			total += int64(n)
+			if progress != nil {
+				progress(n)
+			}
+		}
+		if err == io.EOF {
+			break // caller checks total against the requested size
+		}
+		if err != nil {
+			return total, err
+		}
+	}
+	return total, nil
+}
+
 // downloadPlanToStdout fetches complete ranges through a fixed worker set and
 // writes them in file-offset order. Completed out-of-order ranges wait in a
 // bounded pending window, so a blocked front range does not stop later

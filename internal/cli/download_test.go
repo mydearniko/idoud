@@ -23,6 +23,32 @@ import (
 	"github.com/mydearniko/idoud/internal/protocol"
 )
 
+func TestDownloadRangeRejectsLateFailure(t *testing.T) {
+	for _, tail := range []io.Reader{strings.NewReader("x"), lateDownloadError{}} {
+		for _, stdout := range []bool{false, true} {
+			d := downloader{opts: options{downloadStdout: stdout, requestTimeout: time.Second}}
+			d.client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: 206, ContentLength: -1,
+					Header: http.Header{"Content-Range": {"bytes 0-2/3"}},
+					Body:   io.NopCloser(io.MultiReader(strings.NewReader("abc"), tail)),
+				}, nil
+			})}
+			out := stdoutRangeBuffer{data: make([]byte, 3)}
+			digest, err := d.downloadRangeOnce(t.Context(), out, protocol.DownloadMirror{URL: "https://local.invalid/file"}, protocol.DownloadRange{End: 2, Size: 3}, 3, 0)
+			if err == nil || digest != "" || string(out.data) != "abc" {
+				t.Fatalf("stdout=%v tail=%T digest=%q err=%v", stdout, tail, digest, err)
+			}
+			if r, ok := tail.(*strings.Reader); ok {
+				r.Reset("x")
+			}
+		}
+	}
+}
+
+type lateDownloadError struct{}
+
+func (lateDownloadError) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+
 func downloadTestRangeDigest(payload []byte) string {
 	sum := sha256.Sum256(payload)
 	return hex.EncodeToString(sum[:])

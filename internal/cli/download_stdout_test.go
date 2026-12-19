@@ -97,6 +97,25 @@ func stdoutTestRanges(payload []byte, chunk int) []protocol.DownloadRange {
 	return ranges
 }
 
+func TestDownloadStdoutConcurrentSlots(t *testing.T) {
+	const size = 65539
+	payload := make([]byte, 17*size+23)
+	for i := range payload {
+		payload[i] = byte(i/size + i%251)
+	}
+	srv := &stdoutTestServer{payload: payload, order: stdoutTestRanges(payload, size)}
+	srv.start(t, "Slots01", "slots.bin")
+	d := &downloader{opts: options{parallel: 4, requestTimeout: 3 * time.Second, downloadStdout: true}, client: srv.server.Client()}
+	var out bytes.Buffer
+	err := d.downloadPlanToStdout(t.Context(), protocol.DownloadPlan{
+		FileID: "Slots01", FileName: "slots.bin", Size: int64(len(payload)), Ranges: srv.order,
+		Mirrors: []protocol.DownloadMirror{{URL: srv.server.URL + "/Slots01/slots.bin", SupportsRange: true, MaxParallel: 4}},
+	}, &out)
+	if err != nil || !bytes.Equal(out.Bytes(), payload) {
+		t.Fatalf("stdout: %d bytes, err=%v", out.Len(), err)
+	}
+}
+
 func TestDownloadStdoutOrderedMultiRange(t *testing.T) {
 	payload := []byte("stdout-download-exact-ordered-payload-0123456789")
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)

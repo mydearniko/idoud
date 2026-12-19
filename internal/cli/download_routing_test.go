@@ -707,6 +707,16 @@ func TestDownloadMasterFallbackIsLastTierWithStaleNodeID(t *testing.T) {
 	}
 }
 
+func TestDownloadEscapedMasterKeyStaysLast(t *testing.T) {
+	plan := protocol.DownloadPlan{Mirrors: adaptiveTestMirrors(2, 1)}
+	plan.Mirrors[0].URL += "?part=1&fall%62ack=MASTER"
+	plan.Mirrors[1].URL += "?part=1"
+	got := eligibleDownloadMirrors(plan, protocol.DownloadRange{PrimaryMirror: 0})
+	if len(got) != 2 || got[0] != 1 || got[1] != 0 {
+		t.Fatalf("eligible=%v, want node before master", got)
+	}
+}
+
 func TestAppendEligibleDownloadMirrorsDeduplicatesExplicitList(t *testing.T) {
 	plan := protocol.DownloadPlan{Mirrors: make([]protocol.DownloadMirror, 4)}
 	for i := range plan.Mirrors {

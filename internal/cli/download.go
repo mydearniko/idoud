@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -326,6 +327,25 @@ type downloadRangeWriter struct {
 	offset  int64
 	onWrite func(int)
 	digest  io.Writer
+}
+
+const downloadCopySize = 32 << 10
+
+var downloadCopyBuffers = sync.Pool{New: func() any { return new([downloadCopySize]byte) }}
+
+func copyDownloadRange(dst *downloadRangeWriter, src io.Reader, size int64) (int64, error) {
+	if buf, ok := dst.out.(stdoutRangeBuffer); ok && dst.digest == nil && dst.offset == buf.offset && size == int64(len(buf.data)) {
+		return buf.readFrom(src, dst.onWrite)
+	}
+	limited := io.LimitReader(src, size)
+	if size < downloadCopySize {
+		// io.Copy sizes the scratch buffer to the short tail.
+		return io.Copy(dst, limited)
+	}
+	buf := downloadCopyBuffers.Get().(*[downloadCopySize]byte)
+	n, err := io.CopyBuffer(dst, limited, buf[:])
+	downloadCopyBuffers.Put(buf)
+	return n, err
 }
 
 type downloadResumeState struct {
@@ -1447,7 +1467,7 @@ func (d *downloader) downloadRangeOnce(ctx context.Context, out io.WriterAt, mir
 		hasher = sha256.New()
 		writer.digest = hasher
 	}
-	n, err := io.Copy(writer, io.LimitReader(resp.Body, r.Size))
+	n, err := copyDownloadRange(writer, resp.Body, r.Size)
 	received = n
 	if err != nil {
 		return "", err
@@ -1455,16 +1475,18 @@ func (d *downloader) downloadRangeOnce(ctx context.Context, out io.WriterAt, mir
 	if n != r.Size {
 		return "", fmt.Errorf("mirror returned %d bytes for %d-byte range", n, r.Size)
 	}
+	// The limited reader stops at the range boundary, even if the HTTP
+	// message ends in an error. Verify it before committing a digest.
+	var extra [1]byte
+	read, err := io.ReadFull(resp.Body, extra[:])
+	received += int64(read)
+	if read != 0 {
+		return "", errors.New("mirror returned trailing bytes after range")
+	}
+	if err != io.EOF {
+		return "", err
+	}
 	if d.opts.downloadStdout {
-		var extra [1]byte
-		read, err := io.ReadFull(resp.Body, extra[:])
-		received += int64(read)
-		if read != 0 {
-			return "", errors.New("mirror returned trailing bytes after stdout range")
-		}
-		if err != io.EOF {
-			return "", err
-		}
 		success = true
 		return "", nil
 	}
@@ -1747,6 +1769,12 @@ func downloadMirrorTierOf(mirror protocol.DownloadMirror, index int, plan protoc
 }
 
 func downloadIsMasterFallback(raw string) bool {
+	// An escaped key needs the full query decoder, even for a master URL
+	// labelled as a node. Ordinary node URLs need no parsing here.
+	_, query, ok := strings.Cut(raw, "?")
+	if !ok || (!strings.Contains(query, "fallback=") && !strings.Contains(query, "%")) {
+		return false
+	}
 	parsed, err := url.Parse(raw)
 	if err != nil {
 		return false
@@ -1774,20 +1802,30 @@ func downloadMirrorTierRank(a, b downloadMirrorTier) int {
 // to that list, preserving the server's authorization decision. Mirrors with
 // range support disabled are skipped when alternatives exist.
 func eligibleDownloadMirrors(plan protocol.DownloadPlan, r protocol.DownloadRange) []int {
-	indexes := appendEligibleDownloadMirrors(nil, plan, r)
-	sort.SliceStable(indexes, func(i, j int) bool {
-		a := downloadMirrorTierOf(plan.Mirrors[indexes[i]], indexes[i], plan)
-		b := downloadMirrorTierOf(plan.Mirrors[indexes[j]], indexes[j], plan)
+	count := len(plan.Mirrors)
+	if len(r.MirrorIndexes) > 0 {
+		count = min(count, len(r.MirrorIndexes))
+	}
+	indexes := appendEligibleDownloadMirrors(make([]int, 0, count), plan, r)
+	if len(indexes) < 2 {
+		return indexes
+	}
+	slices.SortFunc(indexes, func(i, j int) int {
+		a := downloadMirrorTierOf(plan.Mirrors[i], i, plan)
+		b := downloadMirrorTierOf(plan.Mirrors[j], j, plan)
 		if rank := downloadMirrorTierRank(a, b); rank != 0 {
-			return rank < 0
+			return rank
 		}
 		// Within a tier, prefer the range's own primary, then plan order.
-		ai := indexes[i] == r.PrimaryMirror
-		bi := indexes[j] == r.PrimaryMirror
-		if ai != bi {
-			return ai
+		if i != j {
+			if i == r.PrimaryMirror {
+				return -1
+			}
+			if j == r.PrimaryMirror {
+				return 1
+			}
 		}
-		return indexes[i] < indexes[j]
+		return i - j
 	})
 	return indexes
 }
@@ -1804,13 +1842,7 @@ func appendEligibleDownloadMirrors(dst []int, plan protocol.DownloadPlan, r prot
 		// Bounded bitmap for duplicate suppression: plan indexes are normally
 		// small and the explicit list is short, so this stays linear instead of
 		// rescanning dst for every listed index.
-		capacity := len(plan.Mirrors) + len(dst)
-		seen := make([]bool, capacity)
-		for _, i := range dst[start:] {
-			if i >= 0 && i < len(seen) {
-				seen[i] = true
-			}
-		}
+		seen := make([]bool, len(plan.Mirrors))
 		for _, i := range r.MirrorIndexes {
 			if i >= 0 && i < len(plan.Mirrors) && !seen[i] {
 				seen[i] = true
