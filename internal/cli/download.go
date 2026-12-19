@@ -34,6 +34,51 @@ type downloader struct {
 	routes         *routeCircuitSet
 	downloadRoutes *downloadRouteMonitor
 	phaseStats     *downloadPhaseStats
+	retryMu        sync.Mutex
+	retryAt        time.Time
+	resumeDeadline time.Time
+}
+
+// The public download quota is per IP, not per alias. Publish the longest
+// pause as soon as headers arrive, before draining an error body.
+func (d *downloader) observeDownloadRetry(resp *http.Response) {
+	if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusServiceUnavailable {
+		return
+	}
+	now := time.Now()
+	delay, ok := retryAfterFromResponse(resp, now)
+	if !ok && resp.StatusCode == http.StatusTooManyRequests {
+		delay = time.Second
+	}
+	if delay > 0 {
+		until := now.Add(delay)
+		d.retryMu.Lock()
+		if until.After(d.retryAt) {
+			d.retryAt = until
+		}
+		d.retryMu.Unlock()
+	}
+}
+
+func (d *downloader) waitDownloadRetry(ctx context.Context) error {
+	for {
+		d.retryMu.Lock()
+		until := d.retryAt
+		d.retryMu.Unlock()
+		if until.IsZero() {
+			return nil
+		}
+		if !d.resumeDeadline.IsZero() && !until.Before(d.resumeDeadline) {
+			return errors.New("download resume timeout: Retry-After exceeds retry window")
+		}
+		delay := time.Until(until)
+		if delay <= 0 {
+			return nil
+		}
+		if err := sleepContext(ctx, delay); err != nil {
+			return err
+		}
+	}
 }
 
 // downloadPhaseStats holds bounded, additive phase totals for one top-level
@@ -373,6 +418,9 @@ func (d *downloader) download(ctx context.Context, raw string) (output string, r
 		}()
 	}
 	startedAt := time.Now()
+	if d.opts.resumeTimeout > 0 {
+		d.resumeDeadline = startedAt.Add(d.opts.resumeTimeout)
+	}
 	var outputPath string
 	var lastErr error
 	stats := &downloadPhaseStats{}
@@ -449,6 +497,9 @@ func (d *downloader) fetchDownloadPlan(ctx context.Context, ref downloadRef) (pr
 	if strings.TrimSpace(ref.planURL) == "" {
 		return protocol.DownloadPlan{}, errors.New("missing download plan URL")
 	}
+	if err := d.waitDownloadRetry(ctx); err != nil {
+		return protocol.DownloadPlan{}, err
+	}
 	reqCtx, cancel := context.WithTimeout(ctx, d.opts.requestTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, ref.planURL, nil)
@@ -465,6 +516,7 @@ func (d *downloader) fetchDownloadPlan(ctx context.Context, ref downloadRef) (pr
 		return protocol.DownloadPlan{}, transportErrorf("download plan", err)
 	}
 	defer resp.Body.Close()
+	d.observeDownloadRetry(resp)
 	body, readErr := readDownloadPlanBody(resp.Body)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return protocol.DownloadPlan{}, &downloadStatusError{status: resp.StatusCode}
@@ -999,6 +1051,9 @@ func (d *downloader) downloadRangeWithRetry(ctx context.Context, out io.WriterAt
 			if err := ctx.Err(); err != nil {
 				return "", err
 			}
+			if err := d.waitDownloadRetry(ctx); err != nil {
+				return "", err
+			}
 			changed := d.downloadRoutes.slotChanges()
 			// Sample pending probes before route eligibility. A completed probe
 			// publishes its circuit result before closing its channel.
@@ -1333,6 +1388,7 @@ func (d *downloader) downloadRangeOnce(ctx context.Context, out io.WriterAt, mir
 		return "", redactTransportError("download range", err)
 	}
 	defer resp.Body.Close()
+	d.observeDownloadRetry(resp)
 	// Deferred so every exit path below reports the same fields; it runs
 	// before the body is closed.
 	received := int64(0)

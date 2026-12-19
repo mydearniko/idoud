@@ -934,7 +934,7 @@ func uploadBackpressureResponse(status int, body string, retryAfterSet bool) boo
 
 func statusMayStillFinalize(status int) bool {
 	switch status {
-	case 404, 409, 425, 429:
+	case 202, 404, 408, 409, 425, 429:
 		return true
 	default:
 		return status >= 500

@@ -2,12 +2,51 @@ package cli
 
 import (
 	"context"
+	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestFinalizeRequiresCompleteMatchingReply(t *testing.T) {
+	const link = "https://idoud.cc/AbC123/file.bin"
+	for _, tc := range []struct {
+		name    string
+		code    int
+		body    string
+		size    int64
+		invalid bool
+	}{
+		{"accepted", 202, link, 0, false},
+		{"timeout", 408, "", 0, false},
+		{"truncated", 200, link, int64(len(link) + 1), false},
+		{"empty truncated", 200, "", 1, false},
+		{"wrong file", 200, "https://idoud.cc/XxYyZz/file.bin", 0, true},
+		{"oversized", 200, link + strings.Repeat("x", maxResponseBodyBytes), 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			u := newFinalizeTestUploader(func(req *http.Request) (*http.Response, error) {
+				calls++
+				if calls == 1 {
+					return &http.Response{StatusCode: tc.code, ContentLength: tc.size, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(link))}, nil
+			})
+			ready, err := u.waitForReadyAttempt(context.Background(), link, time.Second)
+			if tc.invalid {
+				if err == nil || ready || calls != 1 {
+					t.Fatalf("invalid confirmation: ready=%v err=%v calls=%d", ready, err, calls)
+				}
+			} else if err != nil || !ready || calls != 2 {
+				t.Fatalf("confirmation retry: ready=%v err=%v calls=%d", ready, err, calls)
+			}
+		})
+	}
+}
 
 func TestRequestFinalizeUploadObservesHTTPDateSharedCooldown(t *testing.T) {
 	var calls atomic.Int64

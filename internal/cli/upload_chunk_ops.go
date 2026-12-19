@@ -1200,17 +1200,27 @@ func (u *uploader) requestFinalizeUpload(ctx context.Context, fileID string, wai
 	if statusMayStillFinalize(resp.StatusCode) {
 		result.retryAfter, result.retryAfterSet = u.finalizationRetryAfter(target, resp, responseAt)
 	}
-	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
-	bodyText := strings.TrimSpace(string(bodyBytes))
+	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes+1))
 
 	switch {
-	case resp.StatusCode >= 200 && resp.StatusCode < 300:
+	case resp.StatusCode == http.StatusOK:
+		if readErr != nil || (resp.ContentLength > 0 && resp.ContentLength != int64(len(bodyBytes))) {
+			// Poll again, without resending the already uploaded parts.
+			return result, ctx.Err()
+		}
+		if len(bodyBytes) > maxResponseBodyBytes {
+			return result, errors.New("upload finalize response too large")
+		}
+		bodyText := strings.TrimSpace(string(bodyBytes))
 		// An empty 200 still means READY; the public link then comes from the
 		// prepare plan. A non-empty body must be a safe absolute public URL.
 		if bodyText != "" {
 			publicURL, urlErr := validatePublicURL(bodyText)
 			if urlErr != nil {
 				return result, urlErr
+			}
+			if extractShortIDFromURL(publicURL) != fileID {
+				return result, errors.New("upload finalize returned a different file")
 			}
 			result.finalURL = publicURL
 		}
@@ -1325,7 +1335,7 @@ func (u *uploader) probeHead(ctx context.Context, publicURL string) (finalizatio
 	}
 
 	switch {
-	case resp.StatusCode >= 200 && resp.StatusCode < 400:
+	case resp.StatusCode == http.StatusOK:
 		result.ready = true
 		return result, nil
 	case statusMayStillFinalize(resp.StatusCode):

@@ -55,6 +55,61 @@ func downloadRoutingPlan(mirrors []protocol.DownloadMirror, ranges []protocol.Do
 	return protocol.DownloadPlan{FileID: "route", FileName: "route.bin", Size: 26, Mirrors: mirrors, Ranges: ranges}
 }
 
+func TestDownloadRetryAfterAcrossMirrors(t *testing.T) {
+	var calls atomic.Int32
+	var first time.Time
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if calls.Add(1) == 1 {
+			first = time.Now()
+			return &http.Response{StatusCode: 429, Header: http.Header{"Retry-After": {"0.06"}}, Body: http.NoBody}, nil
+		}
+		if gap := time.Since(first); gap < 60*time.Millisecond {
+			t.Errorf("mirror retried after %s", gap)
+		}
+		return &http.Response{StatusCode: 206, ContentLength: 3, Header: http.Header{"Content-Range": {"bytes 0-2/26"}}, Body: io.NopCloser(strings.NewReader("abc"))}, nil
+	})}
+	d := downloader{opts: options{requestTimeout: time.Second}, client: client}
+	plan := downloadRoutingPlan([]protocol.DownloadMirror{
+		{URL: "https://a.example/file", SupportsRange: true, MaxParallel: 1},
+		{Index: 1, URL: "https://b.example/file", SupportsRange: true, MaxParallel: 1},
+	}, nil)
+	f, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	r := protocol.DownloadRange{End: 2, Size: 3, MirrorIndexes: []int{0, 1}}
+	if _, err := d.downloadRangeWithRetry(context.Background(), f, plan, r, nil); err != nil {
+		t.Fatal(err)
+	}
+	var got [3]byte
+	if _, err := f.ReadAt(got[:], 0); err != nil || string(got[:]) != "abc" || calls.Load() != 2 {
+		t.Fatalf("result %q, calls %d, err %v", got, calls.Load(), err)
+	}
+}
+
+func TestDownloadPlanRetryAfterDeadlineAndCancellation(t *testing.T) {
+	var calls atomic.Int32
+	d := downloader{opts: options{requestTimeout: time.Second}, client: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return &http.Response{StatusCode: 503, Header: http.Header{"Retry-After": {"60"}}, Body: http.NoBody}, nil
+	})}}
+	ref := downloadRef{planURL: "https://example.org/plan"}
+	if _, err := d.fetchDownloadPlan(context.Background(), ref); err == nil {
+		t.Fatal("accepted 503")
+	}
+	d.observeDownloadRetry(&http.Response{StatusCode: 429, Header: http.Header{"Retry-After": {"1"}}})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := d.fetchDownloadPlan(ctx, ref); err != context.Canceled {
+		t.Fatalf("cancel: %v", err)
+	}
+	d.resumeDeadline = time.Now().Add(2 * time.Second)
+	if _, err := d.fetchDownloadPlan(context.Background(), ref); err == nil || !strings.Contains(err.Error(), "resume timeout") || calls.Load() != 1 {
+		t.Fatalf("retry exceeded deadline: %v, calls %d", err, calls.Load())
+	}
+}
+
 func TestDownloadPrefersAvailableSameTierMirrorOverBusyPrimary(t *testing.T) {
 	var mu sync.Mutex
 	hits := map[string]int{}
