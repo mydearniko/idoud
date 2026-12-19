@@ -55,6 +55,36 @@ func downloadRoutingPlan(mirrors []protocol.DownloadMirror, ranges []protocol.Do
 	return protocol.DownloadPlan{FileID: "route", FileName: "route.bin", Size: 26, Mirrors: mirrors, Ranges: ranges}
 }
 
+func TestDownloadLateSuccessPreservesNewFailure(t *testing.T) {
+	const raw = "https://a.example/file"
+	d := downloader{opts: options{requestTimeout: time.Second}}
+	d.ensureRouteState()
+	first := true
+	d.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if first {
+			// A parallel range fails while this response is in flight.
+			d.routes.failure(raw, http.StatusServiceUnavailable, nil)
+			first = false
+		}
+		return &http.Response{StatusCode: 206, ContentLength: 3, Header: http.Header{"Content-Range": {"bytes 0-2/26"}}, Body: io.NopCloser(strings.NewReader("abc"))}, nil
+	})}
+	plan := downloadRoutingPlan([]protocol.DownloadMirror{{URL: raw, SupportsRange: true}}, nil)
+	f, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	r := protocol.DownloadRange{End: 2, Size: 3, MirrorIndexes: []int{0}}
+	for _, wantAvailable := range []bool{false, true} {
+		if _, err := d.downloadRangeWithRetry(t.Context(), f, plan, r, nil); err != nil {
+			t.Fatal(err)
+		}
+		if d.routes.available(raw, time.Now()) != wantAvailable {
+			t.Fatalf("expected available=%v after range", wantAvailable)
+		}
+	}
+}
+
 func TestDownloadRetryAfterAcrossMirrors(t *testing.T) {
 	var calls atomic.Int32
 	var first time.Time
@@ -107,6 +137,92 @@ func TestDownloadPlanRetryAfterDeadlineAndCancellation(t *testing.T) {
 	d.resumeDeadline = time.Now().Add(2 * time.Second)
 	if _, err := d.fetchDownloadPlan(context.Background(), ref); err == nil || !strings.Contains(err.Error(), "resume timeout") || calls.Load() != 1 {
 		t.Fatalf("retry exceeded deadline: %v, calls %d", err, calls.Load())
+	}
+}
+
+func TestDownloadSlotCancelledAfterRelease(t *testing.T) {
+	m := newDownloadRouteMonitor()
+	plan := protocol.DownloadPlan{Mirrors: []protocol.DownloadMirror{{URL: "https://a.example/data"}}}
+	m.tryBegin("https://a.example", 1)
+	v := m.slotVersion()
+	first := m.subscribe(v, plan, []int{0})
+	second := m.subscribe(v, plan, []int{0})
+	m.end("https://a.example")
+	select {
+	case <-second.ready:
+		t.Fatal("one release woke both workers")
+	default:
+	}
+	// The cancelled worker selected ctx.Done instead of its ready channel.
+	m.unsubscribe(first)
+	select {
+	case <-second.ready:
+	default:
+		t.Fatal("cancelled worker lost the release")
+	}
+}
+
+func TestDownloadSlotOverlappingChoices(t *testing.T) {
+	m := newDownloadRouteMonitor()
+	plan := protocol.DownloadPlan{Mirrors: []protocol.DownloadMirror{{URL: "https://a.example/data"}, {URL: "https://b.example/data"}}}
+	m.tryBegin("https://a.example", 1)
+	m.tryBegin("https://b.example", 1)
+	v := m.slotVersion()
+	flexible := m.subscribe(v, plan, []int{0, 1})
+	onlyA := m.subscribe(v, plan, []int{0})
+	m.end("https://a.example")
+	m.end("https://b.example")
+	select {
+	case <-flexible.ready:
+		if !m.tryBegin("https://b.example", 1) {
+			t.Fatal("expected B to be free")
+		}
+		m.forward(flexible.offer)
+	default:
+		t.Fatal("flexible worker still waiting")
+	}
+	select {
+	case <-onlyA.ready:
+	default:
+		t.Fatal("A left idle after the flexible worker chose B")
+	}
+}
+
+func TestDownloadSlotWakesCompatibleWaiter(t *testing.T) {
+	m := newDownloadRouteMonitor()
+	plan := protocol.DownloadPlan{Mirrors: []protocol.DownloadMirror{{URL: "https://a.example/data"}, {URL: "https://b.example/data"}}}
+	m.tryBegin("https://b.example", 1)
+	v := m.slotVersion()
+	a := m.subscribe(v, plan, []int{0})
+	b := m.subscribe(v, plan, []int{1})
+	b2 := m.subscribe(v, plan, []int{1})
+	m.end("https://b.example")
+	select {
+	case <-b.ready:
+	default:
+		t.Fatal("lost release")
+	}
+	select {
+	case <-a.ready:
+		t.Fatal("unrelated origin")
+	case <-b2.ready:
+		t.Fatal("woke both waiters")
+	default:
+	}
+	if m.subscribe(v, plan, []int{1}) != nil {
+		t.Fatal("missed concurrent release")
+	}
+	m.unsubscribe(a)
+	m.signalChange()
+	select {
+	case <-b2.ready:
+	default:
+		t.Fatal("missed probe change")
+	}
+	select {
+	case <-a.ready:
+		t.Fatal("cancelled waiter still registered")
+	default:
 	}
 }
 

@@ -160,28 +160,69 @@ type downloadRouteLoad struct {
 type downloadRouteMonitor struct {
 	mu      sync.Mutex
 	loads   map[string]*downloadRouteLoad
-	changed chan struct{}
+	version uint64
+	waiters []*slotWaiter
 }
 
 func newDownloadRouteMonitor() *downloadRouteMonitor {
-	return &downloadRouteMonitor{loads: make(map[string]*downloadRouteLoad), changed: make(chan struct{})}
+	return &downloadRouteMonitor{loads: make(map[string]*downloadRouteLoad)}
 }
 
-func (m *downloadRouteMonitor) slotChanges() <-chan struct{} {
+type slotWaiter struct {
+	origins []string
+	ready   chan struct{}
+	offer   string
+}
+
+func (m *downloadRouteMonitor) slotVersion() uint64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.changed
+	return m.version
 }
 
 func (m *downloadRouteMonitor) signalChange() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.signalChangeLocked()
+	m.version++
+	for _, w := range m.waiters {
+		close(w.ready)
+	}
+	clear(m.waiters)
+	m.waiters = m.waiters[:0]
 }
 
-func (m *downloadRouteMonitor) signalChangeLocked() {
-	close(m.changed)
-	m.changed = make(chan struct{})
+// Register only if no slot or probe changed while selecting candidates.
+func (m *downloadRouteMonitor) subscribe(version uint64, plan protocol.DownloadPlan, candidates []int) *slotWaiter {
+	w := &slotWaiter{ready: make(chan struct{}), origins: make([]string, len(candidates))}
+	for i, idx := range candidates {
+		w.origins[i] = routeOriginKey(plan.Mirrors[idx].URL)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if version != m.version {
+		return nil
+	}
+	m.waiters = append(m.waiters, w)
+	return w
+}
+
+func (m *downloadRouteMonitor) removeLocked(i int) {
+	copy(m.waiters[i:], m.waiters[i+1:])
+	m.waiters[len(m.waiters)-1] = nil
+	m.waiters = m.waiters[:len(m.waiters)-1]
+}
+
+func (m *downloadRouteMonitor) unsubscribe(w *slotWaiter) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i, other := range m.waiters {
+		if other == w {
+			m.removeLocked(i)
+			return
+		}
+	}
+	// Timeout or cancellation raced a release.
+	m.forwardLocked(w.offer)
 }
 
 func (m *downloadRouteMonitor) load(origin string) downloadRouteLoad {
@@ -267,8 +308,35 @@ func (m *downloadRouteMonitor) end(origin string) {
 	m.mu.Lock()
 	if state := m.loads[origin]; state != nil && state.inFlight > 0 {
 		state.inFlight--
-		m.signalChangeLocked()
+		m.version++
+		m.forwardLocked(origin)
 	}
+	m.mu.Unlock()
+}
+
+func (m *downloadRouteMonitor) forwardLocked(origin string) {
+	state := m.loads[origin]
+	if state == nil || state.cap > 0 && state.inFlight >= state.cap {
+		return
+	}
+	for i, w := range m.waiters {
+		for _, key := range w.origins {
+			if key == origin {
+				m.removeLocked(i)
+				w.offer = origin
+				close(w.ready)
+				return
+			}
+		}
+	}
+}
+
+func (m *downloadRouteMonitor) forward(origin string) {
+	if origin == "" {
+		return
+	}
+	m.mu.Lock()
+	m.forwardLocked(origin)
 	m.mu.Unlock()
 }
 
@@ -1057,7 +1125,9 @@ func (d *downloader) downloadRangeWithRetry(ctx context.Context, out io.WriterAt
 		d.ui.chunkStarted()
 	}
 	success := false
+	var offer string
 	defer func() {
+		d.downloadRoutes.forward(offer)
 		if d.ui != nil {
 			d.ui.chunkFinished(success)
 		}
@@ -1074,7 +1144,7 @@ func (d *downloader) downloadRangeWithRetry(ctx context.Context, out io.WriterAt
 			if err := d.waitDownloadRetry(ctx); err != nil {
 				return "", err
 			}
-			changed := d.downloadRoutes.slotChanges()
+			version := d.downloadRoutes.slotVersion()
 			// Sample pending probes before route eligibility. A completed probe
 			// publishes its circuit result before closing its channel.
 			pending := pendingDownloadMirrorProbe(plan, mirrorIndexes, tried, probes)
@@ -1099,22 +1169,33 @@ func (d *downloader) downloadRangeWithRetry(ctx context.Context, out io.WriterAt
 				next = idx
 				break
 			}
+			if offer != "" {
+				if next < 0 || routeOriginKey(plan.Mirrors[next].URL) != offer {
+					d.downloadRoutes.forward(offer)
+				}
+				offer = ""
+			}
 			if next < 0 {
 				if len(candidates) == 0 && !pending {
 					break
 				}
 				waitStarted := time.Now()
+				w := d.downloadRoutes.subscribe(version, plan, candidates)
+				if w == nil {
+					continue
+				}
 				select {
-				case <-changed:
+				case <-w.ready:
+					offer = w.offer
 					d.phaseStats.addQueue(time.Since(waitStarted))
 					continue
 				case <-time.After(250 * time.Millisecond):
-					// Re-check periodically as well: a slot release or probe
-					// completion can race the channel capture, and a missed
-					// signal must not park the range forever.
+					// A circuit may recover just by its backoff expiring.
+					d.downloadRoutes.unsubscribe(w)
 					d.phaseStats.addQueue(time.Since(waitStarted))
 					continue
 				case <-ctx.Done():
+					d.downloadRoutes.unsubscribe(w)
 					d.phaseStats.addQueue(time.Since(waitStarted))
 					return "", ctx.Err()
 				}
@@ -1128,6 +1209,7 @@ func (d *downloader) downloadRangeWithRetry(ctx context.Context, out io.WriterAt
 				}
 			}
 			first = false
+			before := d.routes.snapshot(origin)
 			started := time.Now()
 			if d.phaseStats != nil && downloadIsMasterFallback(mirror.URL) {
 				d.phaseStats.masterGET.Add(1)
@@ -1137,7 +1219,9 @@ func (d *downloader) downloadRangeWithRetry(ctx context.Context, out io.WriterAt
 			d.phaseStats.addTransfer(attemptElapsed)
 			d.downloadRoutes.record(origin, r.Size, attemptElapsed, err == nil)
 			if err == nil {
-				d.routes.success(mirror.URL)
+				if before != (routeCircuitState{}) {
+					d.routes.probeSuccess(mirror.URL, before)
+				}
 				d.downloadRoutes.end(origin)
 				success = true
 				return digest, nil
@@ -1150,6 +1234,7 @@ func (d *downloader) downloadRangeWithRetry(ctx context.Context, out io.WriterAt
 			}
 			d.routes.failure(mirror.URL, status, err)
 			d.downloadRoutes.end(origin)
+			d.downloadRoutes.signalChange()
 			// A permanent file-level error (401/403/404) will not improve by
 			// repeating other mirrors in the same attempt. Preserve failover
 			// for the first round, then stop retrying the whole set.

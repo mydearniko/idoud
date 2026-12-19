@@ -54,6 +54,24 @@ func (u *uploader) ensureRouteState() {
 }
 
 func routeOriginKey(raw string) string {
+	// Common mirror URLs already begin with the canonical origin. Keep
+	// escaped paths, unusual authorities and large backing strings on the
+	// standard parser so invalid URLs retain their original circuit keys.
+	if len(raw) <= 1024 && strings.HasPrefix(raw, "https://") {
+		const start = len("https://")
+		for i := start; i < len(raw); i++ {
+			c := raw[i]
+			if c == '/' && i > start {
+				if strings.IndexFunc(raw[i:], func(r rune) bool { return r < ' ' || r == 127 || r == '%' }) < 0 {
+					return raw[:i]
+				}
+				break
+			}
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '.' || c == '-') {
+				break
+			}
+		}
+	}
 	parsed, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || parsed == nil || parsed.Scheme == "" || parsed.Host == "" {
 		return strings.TrimSpace(raw)
@@ -176,6 +194,12 @@ func (s *routeCircuitSet) probing(raw string, until time.Time) routeCircuitState
 	s.states[key] = state
 	s.mu.Unlock()
 	return state
+}
+
+func (s *routeCircuitSet) snapshot(origin string) routeCircuitState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.states[origin]
 }
 
 // A health response must not clear a circuit changed by a newer request.
