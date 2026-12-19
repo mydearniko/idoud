@@ -56,7 +56,7 @@ func (b stdoutRangeBuffer) readFrom(src io.Reader, progress func(int)) (int64, e
 // downloadPlanToStdout fetches complete ranges through a fixed worker set and
 // writes them in file-offset order. Completed out-of-order ranges wait in a
 // bounded pending window, so a blocked front range does not stop later
-// fetches while the window has room, and a slow consumer cannot grow memory
+// fetches while the window has room, and a slow consumer cannot grow memory.
 func (d *downloader) downloadPlanToStdout(ctx context.Context, plan protocol.DownloadPlan, out io.Writer) error {
 	if plan.Size == 0 {
 		return ctx.Err()
@@ -89,6 +89,8 @@ func (d *downloader) downloadPlanToStdout(ctx context.Context, plan protocol.Dow
 	pending := min(2*workers, slotCap, len(ranges))
 
 	ctx, cancel := context.WithCancelCause(ctx)
+	out, releaseOutput := interruptibleDownloadOutput(ctx, out)
+	defer releaseOutput()
 	var wg sync.WaitGroup
 	defer func() {
 		cancel(nil)
@@ -112,7 +114,6 @@ func (d *downloader) downloadPlanToStdout(ctx context.Context, plan protocol.Dow
 	type completion struct {
 		index int
 		buf   []byte
-		err   error
 	}
 	jobs := make(chan job)
 	completed := make(chan completion, workers)
@@ -127,12 +128,15 @@ func (d *downloader) downloadPlanToStdout(ctx context.Context, plan protocol.Dow
 				case j := <-jobs:
 					buf := stdoutRangeBuffer{data: j.buf[:j.r.Size], offset: j.r.Offset}
 					_, err := d.downloadRangeWithRetry(ctx, buf, plan, j.r, probes)
-					select {
-					case completed <- completion{index: j.index, buf: j.buf, err: err}:
-					case <-ctx.Done():
+					// The coordinator may be blocked writing an earlier range.
+					// Cancel directly so a failed worker can interrupt that write.
+					if err != nil {
+						cancel(err)
 						return
 					}
-					if err != nil {
+					select {
+					case completed <- completion{index: j.index, buf: j.buf}:
+					case <-ctx.Done():
 						return
 					}
 				}
@@ -172,10 +176,6 @@ func (d *downloader) downloadPlanToStdout(ctx context.Context, plan protocol.Dow
 			return context.Cause(ctx)
 		case c := <-completed:
 			inFlight--
-			if c.err != nil {
-				cancel(c.err)
-				return context.Cause(ctx)
-			}
 			ready[c.index] = c.buf
 			for {
 				buf, ok := ready[written]
@@ -184,8 +184,14 @@ func (d *downloader) downloadPlanToStdout(ctx context.Context, plan protocol.Dow
 				}
 				delete(ready, written)
 				r := ranges[written]
+				if err := context.Cause(ctx); err != nil {
+					return err
+				}
 				n, err := out.Write(buf[:r.Size])
 				if err != nil {
+					if cause := context.Cause(ctx); cause != nil {
+						return cause
+					}
 					return fmt.Errorf("stdout download: write: %w", err)
 				}
 				if int64(n) != r.Size {
@@ -196,5 +202,5 @@ func (d *downloader) downloadPlanToStdout(ctx context.Context, plan protocol.Dow
 			}
 		}
 	}
-	return nil
+	return context.Cause(ctx)
 }

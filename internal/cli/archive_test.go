@@ -98,7 +98,7 @@ func TestArchiveSourceStreamsCompatibleTarLZ4(t *testing.T) {
 	opts, _, err := parseFlags([]string{"-z", sourcePath})
 	requireNoError(t, err, "")
 
-	src, cleanup, err := openSource(sourcePath, opts)
+	src, cleanup, err := openSource(t.Context(), sourcePath, opts)
 	requireNoError(t, err, "")
 
 	defer cleanup()
@@ -145,7 +145,7 @@ func TestArchiveSourceStreamsMultiplePathsInArgumentOrder(t *testing.T) {
 	opts, filePath, err := parseFlags([]string{"-z", firstPath, secondPath})
 	requireNoError(t, err, "")
 
-	src, cleanup, err := openSource(filePath, opts)
+	src, cleanup, err := openSource(t.Context(), filePath, opts)
 	requireNoError(t, err, "")
 
 	defer cleanup()
@@ -184,7 +184,7 @@ func TestArchiveSourceMultiplePathsHonorsExplicitName(t *testing.T) {
 	opts, filePath, err := parseFlags([]string{"-z", firstPath, secondPath, "--name", "bundle"})
 	requireNoError(t, err, "")
 
-	src, cleanup, err := openSource(filePath, opts)
+	src, cleanup, err := openSource(t.Context(), filePath, opts)
 	requireNoError(t, err, "")
 
 	defer cleanup()
@@ -208,7 +208,7 @@ func TestArchiveSourceRejectsCollidingTopLevelNames(t *testing.T) {
 	opts, filePath, err := parseFlags([]string{"-z", firstPath, secondPath})
 	requireNoError(t, err, "")
 
-	if _, _, err := openSource(filePath, opts); err == nil || !strings.Contains(err.Error(), "both map to top-level entry") {
+	if _, _, err := openSource(t.Context(), filePath, opts); err == nil || !strings.Contains(err.Error(), "both map to top-level entry") {
 		t.Fatalf("openSource error=%v, want top-level collision", err)
 	}
 }
@@ -223,7 +223,7 @@ func TestArchiveSourceValidatesEveryPathBeforeStreaming(t *testing.T) {
 	opts, filePath, err := parseFlags([]string{"-z", firstPath, missingPath})
 	requireNoError(t, err, "")
 
-	if _, _, err := openSource(filePath, opts); err == nil || !strings.Contains(err.Error(), missingPath) {
+	if _, _, err := openSource(t.Context(), filePath, opts); err == nil || !strings.Contains(err.Error(), missingPath) {
 		t.Fatalf("openSource error=%v, want missing second path", err)
 	}
 }
@@ -244,6 +244,11 @@ func TestPrefetchedTarMatchesSequentialTar(t *testing.T) {
 	requireNoError(t, os.MkdirAll(filepath.Join(root, "nested"), 0o755), "")
 
 	files := map[string][]byte{
+		"00-empty":          nil,
+		"01-full":           bytes.Repeat([]byte{0xab}, 192*1024),
+		"02-tiny":           {1, 2, 3},
+		"03-over-limit":     bytes.Repeat([]byte{0xcd}, 192*1024+1),
+		"04-short":          []byte("no stale bytes from a previous file"),
 		"small.txt":         []byte("small archive entry\n"),
 		"nested/medium.bin": bytes.Repeat([]byte("medium-prefetch-data"), 8192),
 		"nested/large.bin":  bytes.Repeat([]byte("direct-read-data"), 16384),
@@ -253,13 +258,13 @@ func TestPrefetchedTarMatchesSequentialTar(t *testing.T) {
 
 	}
 
-	build := func(prefetched bool) []byte {
+	build := func(workers int) []byte {
 		t.Helper()
 		var output bytes.Buffer
 		writer := tar.NewWriter(&output)
 		var err error
-		if prefetched {
-			err = writeTarPathPrefetched(t.Context(), writer, root, "fixture", archivePrefetchPolicy{workers: 3, maxFileBytes: 192 * 1024})
+		if workers > 0 {
+			err = writeTarPathPrefetched(t.Context(), writer, root, "fixture", archivePrefetchPolicy{workers: workers, maxFileBytes: 192 * 1024})
 		} else {
 			err = writeTarPathSequential(t.Context(), writer, root, "fixture")
 		}
@@ -269,10 +274,24 @@ func TestPrefetchedTarMatchesSequentialTar(t *testing.T) {
 
 		return output.Bytes()
 	}
-	sequential := build(false)
-	prefetched := build(true)
-	if !bytes.Equal(prefetched, sequential) {
-		t.Fatalf("prefetched tar differs from sequential tar: got %d bytes, want %d", len(prefetched), len(sequential))
+	sequential := build(0)
+	for _, workers := range []int{1, 3} {
+		if prefetched := build(workers); !bytes.Equal(prefetched, sequential) {
+			t.Fatalf("prefetched tar (%d workers) differs from sequential tar: got %d bytes, want %d", workers, len(prefetched), len(sequential))
+		}
+	}
+}
+
+func TestArchiveSlotRejectsShortReadAfterReuse(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "payload")
+	var slot archiveSlot
+	requireNoError(t, os.WriteFile(file, []byte("first"), 0600), "")
+	info, err := os.Lstat(file)
+	requireNoError(t, err, "stat: %v")
+	requireNoError(t, slot.read(file, info, 8), "")
+	requireNoError(t, os.WriteFile(file, []byte("no"), 0600), "")
+	if err := slot.read(file, info, 8); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected short read instead of stale data, got %v", err)
 	}
 }
 
@@ -324,7 +343,7 @@ func TestArchiveSourceDerivesCurrentDirectoryName(t *testing.T) {
 	opts, filePath, err := parseFlags([]string{"-z", "."})
 	requireNoError(t, err, "")
 
-	src, cleanup, err := openSource(filePath, opts)
+	src, cleanup, err := openSource(t.Context(), filePath, opts)
 	requireNoError(t, err, "")
 
 	if src.uploadName != "root.tar.lz4" {
@@ -346,7 +365,7 @@ func testArchiveSourceExplicitName(t *testing.T, explicitName, wantName string) 
 	opts, _, err := parseFlags([]string{"-z", "--name", explicitName, sourcePath})
 	requireNoError(t, err, "")
 
-	src, cleanup, err := openSource(sourcePath, opts)
+	src, cleanup, err := openSource(t.Context(), sourcePath, opts)
 	requireNoError(t, err, "")
 
 	defer cleanup()
@@ -380,7 +399,7 @@ func TestArchiveSourceCleanupCancelsBlockedStream(t *testing.T) {
 	opts, _, err := parseFlags([]string{"-z", sourcePath})
 	requireNoError(t, err, "")
 
-	_, cleanup, err := openSource(sourcePath, opts)
+	_, cleanup, err := openSource(t.Context(), sourcePath, opts)
 	requireNoError(t, err, "")
 
 	done := make(chan struct{})
@@ -417,7 +436,7 @@ func TestArchiveSourceRejectsMissingPath(t *testing.T) {
 	opts, _, err := parseFlags([]string{"-z", "missing"})
 	requireNoError(t, err, "")
 
-	if _, _, err := openSource(filepath.Join(t.TempDir(), "missing"), opts); err == nil {
+	if _, _, err := openSource(t.Context(), filepath.Join(t.TempDir(), "missing"), opts); err == nil {
 		t.Fatal("openSource succeeded for a missing archive path")
 	}
 }

@@ -248,7 +248,7 @@ func TestDownloadPrefersAvailableSameTierMirrorOverBusyPrimary(t *testing.T) {
 		[]protocol.DownloadRange{{Index: 0, Offset: 0, End: 25, Size: 26, PrimaryMirror: 0, MirrorIndexes: []int{0, 1}}},
 	)
 	out := filepath.Join(t.TempDir(), "out.bin")
-	if err := d.downloadPlanToFile(context.Background(), plan, out); err != nil {
+	if err := d.downloadPlanToFile(context.Background(), plan, &downloadDestination{path: out}); err != nil {
 		t.Fatalf("downloadPlanToFile: %v", err)
 	}
 	mu.Lock()
@@ -282,7 +282,7 @@ func TestDownloadDoesNotBypassHealthyTierForStandbyWhenBusy(t *testing.T) {
 		[]protocol.DownloadRange{{Index: 0, Offset: 0, End: 25, Size: 26, PrimaryMirror: 0, MirrorIndexes: []int{0, 1}}},
 	)
 	out := filepath.Join(t.TempDir(), "out.bin")
-	if err := d.downloadPlanToFile(context.Background(), plan, out); err != nil {
+	if err := d.downloadPlanToFile(context.Background(), plan, &downloadDestination{path: out}); err != nil {
 		t.Fatalf("downloadPlanToFile: %v", err)
 	}
 	mu.Lock()
@@ -309,7 +309,7 @@ func TestDownloadFailsOverToStandbyWhenPreferredCircuitOpen(t *testing.T) {
 	)
 	d := &downloader{opts: options{parallel: 1, retries: 0, requestTimeout: 2 * time.Second}, client: http.DefaultClient}
 	out := filepath.Join(t.TempDir(), "out.bin")
-	if err := d.downloadPlanToFile(context.Background(), plan, out); err != nil {
+	if err := d.downloadPlanToFile(context.Background(), plan, &downloadDestination{path: out}); err != nil {
 		t.Fatalf("downloadPlanToFile: %v", err)
 	}
 	mu.Lock()
@@ -420,7 +420,7 @@ func TestDownloadCheckpointSetupDoesNotWaitForRouteProbe(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "out.bin")
 	statePath := out + ".idoud.part.json"
 	done := make(chan error, 1)
-	go func() { done <- d.downloadPlanToFile(ctx, plan, out) }()
+	go func() { done <- d.downloadPlanToFile(ctx, plan, &downloadDestination{path: out}) }()
 
 	// While the node probe is held, the checkpoint must already be on disk.
 	// The old serialized path waited at least routeProbeJoinGrace (250ms)
@@ -550,7 +550,7 @@ func TestDownloadHonorsAuthorizedRangeSubset(t *testing.T) {
 	)
 	d := &downloader{opts: options{parallel: 1, retries: 0, requestTimeout: 2 * time.Second}, client: http.DefaultClient}
 	out := filepath.Join(t.TempDir(), "out.bin")
-	if err := d.downloadPlanToFile(context.Background(), plan, out); err != nil {
+	if err := d.downloadPlanToFile(context.Background(), plan, &downloadDestination{path: out}); err != nil {
 		t.Fatalf("downloadPlanToFile: %v", err)
 	}
 	mu.Lock()
@@ -588,7 +588,7 @@ func TestDownloadResumeProbesOnlyMirrorsForMissingRanges(t *testing.T) {
 	requireNoError(t, saveDownloadResumeState(part+".json", downloadResumeState{Version: 1, FileID: plan.FileID, Size: plan.Size,
 		Completed: map[string]bool{downloadRangeKey(complete): true},
 		Digests:   map[string]string{downloadRangeKey(complete): downloadTestRangeDigest([]byte("a"))}}), "seed checkpoint")
-	requireNoError(t, d.downloadPlanToFile(context.Background(), plan, out), "resume download")
+	requireNoError(t, d.downloadPlanToFile(context.Background(), plan, &downloadDestination{path: out}), "resume download")
 	got, err := os.ReadFile(out)
 	requireNoError(t, err, "read published file")
 	mu.Lock()
@@ -614,7 +614,7 @@ func TestDownloadRejectsMisalignedEqualLengthContentRange(t *testing.T) {
 	}
 	defer f.Close()
 	d := &downloader{opts: options{requestTimeout: time.Second}, client: srv.Client()}
-	_, err = d.downloadRangeOnce(context.Background(), f, protocol.DownloadMirror{URL: srv.URL}, protocol.DownloadRange{Offset: 0, End: 17, Size: 18}, 26, 0)
+	_, err = d.downloadRangeOnce(context.Background(), f, protocol.DownloadMirror{URL: srv.URL}, protocol.DownloadRange{Offset: 0, End: 17, Size: 18}, 26, "", 0)
 	if err == nil {
 		t.Fatal("misaligned 206 accepted")
 	}
@@ -659,7 +659,7 @@ func TestDownloadResumeRejectsTruncatedPartFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := &downloader{opts: options{parallel: 2, retries: 0, requestTimeout: time.Second}, client: srv.Client()}
-	if err := d.downloadPlanToFile(context.Background(), plan, out); err != nil {
+	if err := d.downloadPlanToFile(context.Background(), plan, &downloadDestination{path: out}); err != nil {
 		t.Fatalf("downloadPlanToFile: %v", err)
 	}
 	got, err := os.ReadFile(out)
@@ -696,7 +696,7 @@ func TestDownloadSpeedFeedbackPrefersFastSameTierMirror(t *testing.T) {
 	)
 	d := &downloader{opts: options{parallel: 1, retries: 0, requestTimeout: 3 * time.Second}, client: http.DefaultClient}
 	out := filepath.Join(t.TempDir(), "out.bin")
-	if err := d.downloadPlanToFile(context.Background(), plan, out); err != nil {
+	if err := d.downloadPlanToFile(context.Background(), plan, &downloadDestination{path: out}); err != nil {
 		t.Fatalf("downloadPlanToFile: %v", err)
 	}
 	mu.Lock()
@@ -748,7 +748,7 @@ func TestDownloadLimitsQueueOnSaturatedPrimary(t *testing.T) {
 	)
 	d := &downloader{opts: options{parallel: 2, retries: 0, requestTimeout: 3 * time.Second}, client: srv.Client()}
 	out := filepath.Join(t.TempDir(), "out.bin")
-	if err := d.downloadPlanToFile(context.Background(), plan, out); err != nil {
+	if err := d.downloadPlanToFile(context.Background(), plan, &downloadDestination{path: out}); err != nil {
 		t.Fatalf("downloadPlanToFile: %v", err)
 	}
 	mu.Lock()
@@ -801,7 +801,7 @@ func TestDownloadResumeRejectsChangedETag(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := &downloader{opts: options{parallel: 2, retries: 0, requestTimeout: time.Second}, client: srv.Client()}
-	if err := d.downloadPlanToFile(context.Background(), plan, out); err != nil {
+	if err := d.downloadPlanToFile(context.Background(), plan, &downloadDestination{path: out}); err != nil {
 		t.Fatalf("downloadPlanToFile: %v", err)
 	}
 	mu.Lock()
@@ -1076,7 +1076,7 @@ func TestDownloadAdaptiveWorkersReachAdvertisedConcurrency(t *testing.T) {
 				client: &http.Client{Transport: transport}}
 			out := filepath.Join(t.TempDir(), "out.bin")
 			done := make(chan error, 1)
-			go func() { done <- d.downloadPlanToFile(ctx, plan, out) }()
+			go func() { done <- d.downloadPlanToFile(ctx, plan, &downloadDestination{path: out}) }()
 			select {
 			case <-reached:
 			case <-ctx.Done():

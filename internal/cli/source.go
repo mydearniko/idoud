@@ -1,7 +1,7 @@
 package cli
 
 import (
-	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -11,7 +11,42 @@ import (
 	"strings"
 )
 
-func openSource(filePath string, opts options) (*sourceFile, func(), error) {
+// Compare the opened file, not just its name. A redirected descriptor can
+// start partway through a file and need not have a usable pathname at all.
+type uploadInput struct {
+	file    *os.File
+	initial os.FileInfo
+}
+
+var errUploadInputChanged = errors.New("input file changed during upload; retry with a stable file")
+
+func (src *sourceFile) checkInput() error {
+	in := src.input
+	if in == nil {
+		return nil
+	}
+	info, err := in.file.Stat()
+	if err != nil {
+		return fmt.Errorf("%w: %w", errUploadInputChanged, err)
+	}
+	if info.Size() != in.initial.Size() || !info.ModTime().Equal(in.initial.ModTime()) ||
+		inputVersion(info) != inputVersion(in.initial) {
+		return errUploadInputChanged
+	}
+	return nil
+}
+
+func (src *sourceFile) checkInputPath() error {
+	if src.input != nil && !src.fromStdin {
+		info, err := os.Stat(src.displayName)
+		if err != nil || !os.SameFile(info, src.input.initial) {
+			return errUploadInputChanged
+		}
+	}
+	return src.checkInput()
+}
+
+func openSource(ctx context.Context, filePath string, opts options) (*sourceFile, func(), error) {
 	if opts.archive {
 		paths := opts.archivePaths
 		if len(paths) == 0 {
@@ -20,7 +55,7 @@ func openSource(filePath string, opts options) (*sourceFile, func(), error) {
 		return openArchiveSources(paths, opts)
 	}
 	if opts.stdin {
-		return openStdinSource(os.Stdin, opts)
+		return openStdinSource(ctx, os.Stdin, opts)
 	}
 
 	file, err := os.Open(filePath)
@@ -71,7 +106,7 @@ func openSource(filePath string, opts options) (*sourceFile, func(), error) {
 		uploadURLs:              uploadURLs,
 		uploadURLParsedByServer: uploadParsed,
 		displayName:             filePath,
-		modTimeUnixNano:         stat.ModTime().UnixNano(),
+		input:                   &uploadInput{file: file, initial: stat},
 	}
 	cleanup := func() {
 		if src.closer != nil {
@@ -89,7 +124,27 @@ func canReadAutomaticStdin(stdin *os.File) bool {
 	return err == nil && stat.Mode()&os.ModeCharDevice == 0
 }
 
-func openStdinSource(stdin *os.File, opts options) (*sourceFile, func(), error) {
+// Detection and upload share one sequential reader. Replay the inspected
+// bytes first, then use the current phase's cancellation for pipe reads.
+type stdinPipe struct {
+	ctx    context.Context
+	file   *os.File
+	prefix []byte
+}
+
+func (p *stdinPipe) Read(dst []byte) (int, error) {
+	if err := p.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if len(p.prefix) != 0 {
+		n := copy(dst, p.prefix)
+		p.prefix = p.prefix[n:]
+		return n, nil
+	}
+	return p.readPipe(dst)
+}
+
+func openStdinSource(ctx context.Context, stdin *os.File, opts options) (*sourceFile, func(), error) {
 	if stdin == nil {
 		return nil, nil, errors.New("stdin is unavailable")
 	}
@@ -100,29 +155,41 @@ func openStdinSource(stdin *os.File, opts options) (*sourceFile, func(), error) 
 	if stat.Mode()&os.ModeCharDevice != 0 {
 		return nil, nil, errors.New("stdin is a TTY; pipe data or pass a file path")
 	}
-	if before, after, changed := tuneStdinPipeBuffer(stdin); changed && opts.debug {
-		stderrLogf("debug stdin_pipe_size before=%d after=%d", before, after)
+	var offset, remaining int64
+	var stream io.Reader = stdin
+	var pipe *stdinPipe
+	if stat.Mode().IsRegular() {
+		offset, err = stdin.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return nil, nil, fmt.Errorf("stdin position: %w", err)
+		}
+		remaining = max(0, stat.Size()-offset)
+	} else {
+		if before, after, changed := tuneStdinPipeBuffer(stdin); changed && opts.debug {
+			stderrLogf("debug stdin_pipe_size before=%d after=%d", before, after)
+		}
+		pipe = &stdinPipe{ctx: ctx, file: stdin}
+		stream = pipe
 	}
 
 	name := sanitizeFilename(opts.nameOverride)
 	needsExtension := strings.TrimSpace(opts.nameOverride) == "" || !filenameHasExtension(name)
-	stream := io.Reader(stdin)
 	if needsExtension {
 		var prefix []byte
 		var extension string
 		if stat.Mode().IsRegular() {
-			sniffSize := stat.Size()
+			sniffSize := remaining
 			if opts.stdinSize > 0 && opts.stdinSize < sniffSize {
 				sniffSize = opts.stdinSize
 			}
-			_, extension, err = sniffFileExtension(io.NewSectionReader(stdin, 0, sniffSize))
+			_, extension, err = sniffFileExtension(io.NewSectionReader(stdin, offset, sniffSize))
 		} else {
-			sniffReader := io.Reader(stdin)
+			sniffReader := stream
 			if opts.stdinSize > 0 {
-				sniffReader = io.LimitReader(stdin, opts.stdinSize)
+				sniffReader = io.LimitReader(stream, opts.stdinSize)
 			}
 			prefix, extension, err = sniffFileExtension(sniffReader)
-			stream = io.MultiReader(bytes.NewReader(prefix), stdin)
+			pipe.prefix = prefix
 		}
 		if err != nil {
 			return nil, nil, fmt.Errorf("detect stdin file type failed: %w", err)
@@ -151,6 +218,9 @@ func openStdinSource(stdin *os.File, opts options) (*sourceFile, func(), error) 
 		fromStdin:               true,
 	}
 
+	if stat.Mode().IsRegular() {
+		src.input = &uploadInput{file: stdin, initial: stat}
+	}
 	if opts.stdinSize > 0 {
 		src.size = opts.stdinSize
 		src.knownSize = true
@@ -158,10 +228,10 @@ func openStdinSource(stdin *os.File, opts options) (*sourceFile, func(), error) 
 	}
 
 	if stat.Mode().IsRegular() {
-		src.readerAt = stdin
+		src.readerAt = io.NewSectionReader(stdin, offset, remaining)
 		src.stream = nil
-		src.size = stat.Size()
-		src.knownSize = src.size >= 0
+		src.size = remaining
+		src.knownSize = true
 	}
 
 	return src, func() {}, nil

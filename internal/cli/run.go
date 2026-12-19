@@ -108,8 +108,13 @@ func runTransfer(args []string) int {
 		return 0
 	}
 
-	src, cleanup, err := openSource(filePath, opts)
+	src, cleanup, err := openSource(ctx, filePath, opts)
 	if err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			out.printTransferCanceled("upload")
+			strictWriteWall("upload", interruptExitCode, ctx.Err())
+			return interruptExitCode
+		}
 		out.printInputError(err)
 		strictWriteWall("upload", 1, err)
 		return 1

@@ -171,7 +171,7 @@ func newDownloadRouteMonitor() *downloadRouteMonitor {
 type slotWaiter struct {
 	origins []string
 	ready   chan struct{}
-	offer   string
+	offer   string // Published before closing ready; not a reservation.
 }
 
 func (m *downloadRouteMonitor) slotVersion() uint64 {
@@ -446,6 +446,14 @@ func (e *downloadStatusError) Error() string {
 	return fmt.Sprintf("%s %d", prefix, e.status)
 }
 
+// The errno wrapped by a path or rename error can also satisfy net.Error.
+// Neither another mirror nor refreshing the plan fixes a local write failure.
+func downloadFileError(err error) bool {
+	var pathErr *os.PathError
+	var linkErr *os.LinkError
+	return errors.As(err, &pathErr) || errors.As(err, &linkErr)
+}
+
 func permanentDownloadError(err error) bool {
 	var statusErr *downloadStatusError
 	if errors.As(err, &statusErr) && statusErr != nil {
@@ -457,6 +465,9 @@ func permanentDownloadError(err error) bool {
 		default:
 			return true
 		}
+	}
+	if downloadFileError(err) {
+		return true
 	}
 	var netErr net.Error
 	if errors.As(err, &netErr) {
@@ -509,7 +520,7 @@ func (d *downloader) download(ctx context.Context, raw string) (output string, r
 	if d.opts.resumeTimeout > 0 {
 		d.resumeDeadline = startedAt.Add(d.opts.resumeTimeout)
 	}
-	var outputPath string
+	var dest downloadDestination
 	var lastErr error
 	stats := &downloadPhaseStats{}
 	defer stats.log(d.opts)
@@ -522,6 +533,9 @@ func (d *downloader) download(ctx context.Context, raw string) (output string, r
 		if planErr == nil {
 			planErr = validateDownloadPlan(plan)
 		}
+		if planErr == nil && plan.FileID != ref.fileID {
+			planErr = errors.New("download plan is for a different file")
+		}
 		if d.opts.downloadStdout {
 			stats.plan += time.Since(planStarted)
 			if planErr != nil {
@@ -533,18 +547,18 @@ func (d *downloader) download(ctx context.Context, raw string) (output string, r
 			}
 			return "", d.downloadPlanToStdout(ctx, plan, os.Stdout)
 		}
-		if planErr == nil && outputPath == "" {
-			outputPath, planErr = resolveDownloadOutputPath(d.opts.downloadOutput, plan.FileName, ref.fileID)
+		if planErr == nil && dest.path == "" {
+			dest.path, planErr = resolveDownloadOutputPath(d.opts.downloadOutput, plan.FileName, ref.fileID)
 			if planErr == nil && d.ui != nil {
-				d.ui.setDestination(outputPath)
+				d.ui.setDestination(dest.path)
 			}
 		}
 		stats.plan += time.Since(planStarted)
 		if planErr == nil {
 			d.phaseStats = stats
-			if downloadErr := d.downloadPlanToFile(ctx, plan, outputPath); downloadErr == nil {
+			if downloadErr := d.downloadPlanToFile(ctx, plan, &dest); downloadErr == nil {
 				strictMarkIntact()
-				return outputPath, nil
+				return dest.path, nil
 			} else {
 				planErr = downloadErr
 			}
@@ -578,6 +592,25 @@ func (d *downloader) download(ctx context.Context, raw string) (output string, r
 	}
 }
 
+// A missing, null or repeated size must not turn a malformed plan into
+// permission to replace a local file with an empty one.
+type downloadPlanSize struct {
+	value int64
+	set   bool
+}
+
+func (s *downloadPlanSize) UnmarshalJSON(data []byte) error {
+	if s.set {
+		return errors.New("duplicate download size")
+	}
+	n, err := strconv.ParseInt(string(data), 10, 64)
+	if err != nil || n < 0 {
+		return errors.New("invalid download size")
+	}
+	s.value, s.set = n, true
+	return nil
+}
+
 func (d *downloader) fetchDownloadPlan(ctx context.Context, ref downloadRef) (protocol.DownloadPlan, error) {
 	if d == nil || d.client == nil {
 		return protocol.DownloadPlan{}, errors.New("missing download client")
@@ -606,17 +639,24 @@ func (d *downloader) fetchDownloadPlan(ctx context.Context, ref downloadRef) (pr
 	defer resp.Body.Close()
 	d.observeDownloadRetry(resp)
 	body, readErr := readDownloadPlanBody(resp.Body)
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if resp.StatusCode != http.StatusOK {
 		return protocol.DownloadPlan{}, &downloadStatusError{status: resp.StatusCode}
 	}
 	if readErr != nil {
 		return protocol.DownloadPlan{}, fmt.Errorf("read download plan: %w", readErr)
 	}
-	var plan protocol.DownloadPlan
-	if err := json.Unmarshal(body, &plan); err != nil {
+	var response struct {
+		protocol.DownloadPlan
+		Size downloadPlanSize `json:"size"`
+	}
+	if err := json.Unmarshal(body, &response); err != nil {
 		return protocol.DownloadPlan{}, fmt.Errorf("decode download plan: %w", err)
 	}
-	return plan, nil
+	if !response.Size.set {
+		return protocol.DownloadPlan{}, errors.New("download plan is missing file size")
+	}
+	response.DownloadPlan.Size = response.Size.value
+	return response.DownloadPlan, nil
 }
 
 func readDownloadPlanBody(body io.Reader) ([]byte, error) {
@@ -640,6 +680,9 @@ func validateDownloadPlan(plan protocol.DownloadPlan) error {
 	if plan.Size < 0 {
 		return errors.New("download plan has invalid size")
 	}
+	if plan.Size == 0 && plan.ChunkCount != 0 {
+		return errors.New("download plan lists chunks for an empty file")
+	}
 	if plan.Size > 0 && len(plan.Ranges) == 0 {
 		return errors.New("download plan has no ranges")
 	}
@@ -662,29 +705,117 @@ func validateDownloadPlan(plan protocol.DownloadPlan) error {
 	return validateDownloadRanges(plan)
 }
 
-func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.DownloadPlan, outputPath string) error {
+var errDownloadBusy = errors.New("another download is already writing to this destination")
+
+// Keep the first observation across plan refreshes. The lock coordinates
+// downloaders, not editors or other programs that may save to the same path.
+type downloadDestination struct {
+	path    string
+	initial os.FileInfo
+	checked bool
+}
+
+func (dst *downloadDestination) check() error {
+	info, err := os.Lstat(dst.path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if info != nil && !info.Mode().IsRegular() {
+		return errors.New("download destination is not a regular file; choose another path with -O")
+	}
+	if !dst.checked {
+		name := strings.ToLower(filepath.Base(dst.path))
+		if strings.HasSuffix(name, ".idoud.part") || strings.HasSuffix(name, ".idoud.part.json") || strings.HasSuffix(name, ".idoud.lock") {
+			return errors.New("download destination uses a reserved suffix; choose another path with -O")
+		}
+		dst.initial, dst.checked = info, true
+		return nil
+	}
+	old := dst.initial
+	if (old == nil) != (info == nil) || old != nil && (!os.SameFile(old, info) || old.Mode() != info.Mode() ||
+		old.Size() != info.Size() || !old.ModTime().Equal(info.ModTime()) || inputVersion(old) != inputVersion(info)) {
+		return errors.New("download destination changed during transfer; check the local file before retrying")
+	}
+	return nil
+}
+
+func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.DownloadPlan, dst *downloadDestination) error {
+	outputPath := dst.path
 	partPath := outputPath + ".idoud.part"
 	statePath := partPath + ".json"
-	state := loadDownloadResumeState(statePath)
-	canResume := state.Version == 1 && state.FileID == plan.FileID && state.Size == plan.Size && (state.ETag == "" || plan.ETag == "" || state.ETag == plan.ETag)
-	// A checkpoint is only valid if the sparse part file still covers the
-	// whole planned size. Truncate extends with zeros, so resuming over a
-	// missing or shortened part would silently publish zero-filled ranges.
-	if canResume {
-		if info, statErr := os.Stat(partPath); statErr != nil || info.Size() < plan.Size {
-			canResume = false
-		}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	// A completed range key is only trusted when the checkpoint carries a
-	// digest that still matches the bytes in the part file. Checkpoints
-	// written before digests existed, and ranges whose bytes changed after
-	// the checkpoint was written, are treated as unfinished and refetched.
-	if canResume {
-		if err := verifyDownloadCheckpoint(ctx, partPath, plan, &state); err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
+	// Hold through publication and checkpoint removal. In particular, never
+	// discard a mismatched checkpoint belonging to another active download.
+	unlock, err := lockDownloadOutput(outputPath + ".idoud.lock")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := dst.check(); err != nil {
+		return err
+	}
+	if info, err := os.Lstat(statePath); err == nil && !info.Mode().IsRegular() {
+		return errors.New("download checkpoint is not a regular file")
+	} else if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("stat download checkpoint: %w", err)
+	}
+	state := loadDownloadResumeState(statePath)
+	part, err := os.Lstat(partPath)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("stat download part: %w", err)
+	}
+	if part != nil && !part.Mode().IsRegular() {
+		return errors.New("download part is not a regular file")
+	}
+	// An absent ETag is only compatible with another untagged plan. A local
+	// digest proves the saved bytes, not which remote version they came from.
+	canResume := state.Version == 1 && state.FileID == plan.FileID && state.Size == plan.Size &&
+		state.ETag == plan.ETag && part != nil && part.Size() >= plan.Size
+	flags := os.O_RDWR
+	if !canResume {
+		if part != nil {
+			if err := os.Remove(partPath); err != nil {
+				return fmt.Errorf("discard stale download part: %w", err)
 			}
-			canResume = false
+		}
+		flags = os.O_CREATE | os.O_EXCL | os.O_WRONLY
+	}
+	// Do not make a private destination readable through its partial file
+	// or the replacement. OpenFile also applies the process umask.
+	mode := os.FileMode(0o666)
+	if dst.initial != nil {
+		mode &= dst.initial.Mode().Perm()
+	}
+	out, err := os.OpenFile(partPath, flags, mode)
+	if err != nil {
+		return fmt.Errorf("open output: %w", err)
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = out.Close()
+		}
+	}()
+	if canResume {
+		// Verify and update the very same file. Never extend a shortened
+		// part with zeroes and then trust its checkpoint.
+		info, err := out.Stat()
+		if err != nil {
+			return fmt.Errorf("stat output: %w", err)
+		}
+		if !os.SameFile(info, part) || info.Size() < plan.Size {
+			return errors.New("download part changed before resume")
+		}
+		if dst.initial != nil && os.SameFile(info, dst.initial) {
+			return errors.New("download part and destination are the same file")
+		}
+		if err := prepareResumedPart(out, info, mode); err != nil {
+			return fmt.Errorf("prepare download part: %w", err)
+		}
+		if err := verifyDownloadCheckpoint(ctx, out, plan, &state); err != nil {
+			return err
 		}
 	}
 	if !canResume {
@@ -708,58 +839,31 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 	// pending set can be smaller than the plan, so configuring from
 	// plan.Ranges would overstate concurrency.
 	d.configureDownloadProgress(plan, pendingRanges)
-	if canResume && len(plan.Ranges) > 0 && len(pendingRanges) == 0 {
-		// A fully resumed download has no route work to do. Skip the shared
-		// health probe and leave the existing checkpoint untouched; every
-		// completed range digest was verified against the part file above,
-		// so publication below still checks the exact planned size.
-		return d.finishResumedDownload(ctx, plan, outputPath, partPath, statePath)
+	if len(pendingRanges) == 0 {
+		// Empty and fully verified files need neither probes nor a checkpoint rewrite.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if d.ui != nil {
+			d.ui.setBaseline(completedBytes, completedRanges)
+			d.ui.setPhase(transferPhaseSaving)
+		}
+		if canResume && part.Size() > plan.Size {
+			if err := out.Truncate(plan.Size); err != nil {
+				return fmt.Errorf("size output: %w", err)
+			}
+		}
+		closed, err = d.publishDownloadPart(out, plan.Size, dst, statePath)
+		return err
 	}
 	probeCtx, cancelProbes := context.WithCancel(ctx)
 	defer cancelProbes()
-	var probeState *downloadRouteProbeState
-	if len(pendingRanges) > 0 {
-		if d.ui != nil {
-			d.ui.setPhase(transferPhaseConnecting)
-		}
-		probeState = d.launchDownloadRouteProbes(probeCtx, plan, pendingRanges)
-		// Local setup (part file, checkpoint, progress baseline) does not
-		// depend on health results. Doing it while probes are in flight keeps
-		// a slow probe from stalling work that is purely local. If setup
-		// fails, cancelProbes releases the in-flight probes on return.
+	if d.ui != nil {
+		d.ui.setPhase(transferPhaseConnecting)
 	}
-	if !canResume {
-		_ = os.Remove(partPath)
-	}
-	out, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY, 0o666)
-	if err != nil {
-		return fmt.Errorf("open output: %w", err)
-	}
-	closed := false
-	defer func() {
-		if !closed {
-			_ = out.Close()
-		}
-	}()
-	if plan.Size >= 0 {
-		if err := out.Truncate(plan.Size); err != nil {
-			return fmt.Errorf("size output: %w", err)
-		}
-	}
-	if plan.Size == 0 {
-		if d.ui != nil {
-			d.ui.setBaseline(0, 0)
-			d.ui.setPhase(transferPhaseSaving)
-		}
-		if err := out.Close(); err != nil {
-			return err
-		}
-		closed = true
-		if err := replaceFilePath(partPath, outputPath); err != nil {
-			return fmt.Errorf("finish output: %w", err)
-		}
-		_ = os.Remove(statePath)
-		return nil
+	probeState := d.launchDownloadRouteProbes(probeCtx, plan, pendingRanges)
+	if err := out.Truncate(plan.Size); err != nil {
+		return fmt.Errorf("size output: %w", err)
 	}
 	checkpointStarted := time.Now()
 	if err := saveDownloadResumeState(statePath, state); err != nil {
@@ -847,29 +951,17 @@ sendJobs:
 	if d.ui != nil {
 		d.ui.setPhase(transferPhaseSaving)
 	}
-	closed, publishErr := d.publishDownloadPart(out, partPath, outputPath, statePath)
-	return publishErr
+	closed, err = d.publishDownloadPart(out, plan.Size, dst, statePath)
+	return err
 }
 
 func downloadRangeKey(r protocol.DownloadRange) string {
 	return fmt.Sprintf("%d-%d", r.Offset, r.End)
 }
 
-// verifyDownloadCheckpoint removes completed range claims that the part file
-// no longer proves. A missing digest is an old-format checkpoint and is
-// treated exactly like a mismatch: the range is refetched. An error opening
-// the part file is returned so the caller can abandon resume entirely; a
-// read error inside one range counts as a mismatch and refetches that range.
-func verifyDownloadCheckpoint(ctx context.Context, partPath string, plan protocol.DownloadPlan, state *downloadResumeState) error {
-	if state == nil || len(state.Completed) == 0 {
-		return nil
-	}
-	file, err := os.Open(partPath)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	// Limit concurrent reads and keep scratch space within 512 KiB.
+// Old checkpoints without digests and mismatching local bytes are refetched.
+func verifyDownloadCheckpoint(ctx context.Context, file *os.File, plan protocol.DownloadPlan, state *downloadResumeState) error {
+	// Keep reads near the sequential frontier and cap scratch space at 512 KiB.
 	workers := min(4, runtime.GOMAXPROCS(0), len(state.Completed), len(plan.Ranges))
 	var next atomic.Int64
 	var mu sync.Mutex
@@ -920,57 +1012,11 @@ func downloadRangeDigestMatches(file *os.File, r protocol.DownloadRange, want st
 	return strings.EqualFold(hex.EncodeToString(hasher.Sum(nil)), want)
 }
 
-// finishResumedDownload publishes a part file whose checkpoint covers every
-// planned range. It deliberately avoids health probing, route configuration,
-// worker startup, and any checkpoint rewrite: every completed range digest was
-// verified against the part file, and the planned range set was checked before
-// this helper was called. The part file size is re-checked from the opened
-// handle to close the stat/open race; a short or missing part is rejected
-// rather than published with zero-filled holes. A longer part is truncated to
-// the exact planned size, matching the ordinary resume path. The file is still
-// fsynced and atomically renamed, so resume integrity and output routing are
-// the same as a freshly transferred download.
-func (d *downloader) finishResumedDownload(ctx context.Context, plan protocol.DownloadPlan, outputPath, partPath, statePath string) error {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-	}
-	if d.ui != nil {
-		d.ui.setBaseline(plan.Size, int64(len(plan.Ranges)))
-		d.ui.setPhase(transferPhaseSaving)
-	}
-	out, err := os.OpenFile(partPath, os.O_WRONLY, 0o666)
-	if err != nil {
-		return fmt.Errorf("open output: %w", err)
-	}
-	closed := false
-	defer func() {
-		if !closed {
-			_ = out.Close()
-		}
-	}()
-	info, err := out.Stat()
-	if err != nil {
-		return fmt.Errorf("stat output: %w", err)
-	}
-	if info.Size() < plan.Size {
-		return fmt.Errorf("download checkpoint part file is %d bytes, want at least %d", info.Size(), plan.Size)
-	}
-	if info.Size() > plan.Size {
-		if err := out.Truncate(plan.Size); err != nil {
-			return fmt.Errorf("size output: %w", err)
-		}
-	}
-	closed, publishErr := d.publishDownloadPart(out, partPath, outputPath, statePath)
-	return publishErr
-}
-
 // publishDownloadPart syncs a fully written part file, closes it, atomically
 // renames it into place, and drops the resume checkpoint. It reports whether
 // the handle was closed so a caller's deferred close guard stays accurate when
 // an earlier step fails.
-func (d *downloader) publishDownloadPart(out *os.File, partPath, outputPath, statePath string) (bool, error) {
+func (d *downloader) publishDownloadPart(out *os.File, size int64, dst *downloadDestination, statePath string) (bool, error) {
 	syncStarted := time.Now()
 	if err := out.Sync(); err != nil {
 		return false, fmt.Errorf("sync output: %w", err)
@@ -978,11 +1024,27 @@ func (d *downloader) publishDownloadPart(out *os.File, partPath, outputPath, sta
 	if d.phaseStats != nil {
 		d.phaseStats.sync += time.Since(syncStarted)
 	}
+	info, err := out.Stat()
+	if err != nil {
+		return false, fmt.Errorf("stat output: %w", err)
+	}
 	if err := out.Close(); err != nil {
-		return false, fmt.Errorf("close output: %w", err)
+		return true, fmt.Errorf("close output: %w", err)
 	}
 	publishStarted := time.Now()
-	if err := replaceFilePath(partPath, outputPath); err != nil {
+	partPath := out.Name()
+	part, err := os.Lstat(partPath)
+	if err != nil {
+		return true, fmt.Errorf("stat download part: %w", err)
+	}
+	if !os.SameFile(info, part) || part.Size() != size {
+		return true, errors.New("download part changed before publication")
+	}
+	if err := dst.check(); err != nil {
+		return true, err
+	}
+	// Never unlink the previous output to work around a failed rename.
+	if err := os.Rename(partPath, dst.path); err != nil {
 		return true, fmt.Errorf("finish output: %w", err)
 	}
 	_ = os.Remove(statePath)
@@ -1115,11 +1177,21 @@ func saveDownloadResumeState(path string, state downloadResumeState) error {
 }
 
 func writeDownloadCheckpoint(path string, data []byte) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".idoud-checkpoint-*")
+	if err != nil {
 		return err
 	}
-	return replaceFilePath(tmp, path)
+	_, err = tmp.Write(data)
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), path)
+	}
+	if err != nil {
+		_ = os.Remove(tmp.Name())
+	}
+	return err
 }
 
 func (d *downloader) downloadRangeWithRetry(ctx context.Context, out io.WriterAt, plan protocol.DownloadPlan, r protocol.DownloadRange, probes map[string]chan struct{}) (string, error) {
@@ -1172,6 +1244,8 @@ func (d *downloader) downloadRangeWithRetry(ctx context.Context, out io.WriterAt
 				next = idx
 				break
 			}
+			// Reselection can prefer a different peer. Don't strand workers
+			// that can only use the released origin.
 			if offer != "" {
 				if next < 0 || routeOriginKey(plan.Mirrors[next].URL) != offer {
 					d.downloadRoutes.forward(offer)
@@ -1217,9 +1291,13 @@ func (d *downloader) downloadRangeWithRetry(ctx context.Context, out io.WriterAt
 			if d.phaseStats != nil && downloadIsMasterFallback(mirror.URL) {
 				d.phaseStats.masterGET.Add(1)
 			}
-			digest, err := d.downloadRangeOnce(ctx, out, mirror, r, plan.Size, attempt)
+			digest, err := d.downloadRangeOnce(ctx, out, mirror, r, plan.Size, plan.ETag, attempt)
 			attemptElapsed := time.Since(started)
 			d.phaseStats.addTransfer(attemptElapsed)
+			if err != nil && downloadFileError(err) {
+				d.downloadRoutes.end(origin)
+				return "", fmt.Errorf("write download range %d: %w", r.Index, err)
+			}
 			d.downloadRoutes.record(origin, r.Size, attemptElapsed, err == nil)
 			if err == nil {
 				if before != (routeCircuitState{}) {
@@ -1450,7 +1528,11 @@ func tierHealthy(routes *routeCircuitSet, plan protocol.DownloadPlan, eligible [
 	return false
 }
 
-func (d *downloader) downloadRangeOnce(ctx context.Context, out io.WriterAt, mirror protocol.DownloadMirror, r protocol.DownloadRange, planSize int64, attempt int) (string, error) {
+func validDownloadETag(tags []string, planETag string) bool {
+	return len(tags) == 0 || len(tags) == 1 && (planETag == "" || strings.TrimSpace(tags[0]) == planETag)
+}
+
+func (d *downloader) downloadRangeOnce(ctx context.Context, out io.WriterAt, mirror protocol.DownloadMirror, r protocol.DownloadRange, planSize int64, planETag string, attempt int) (string, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, d.opts.requestTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, mirror.URL, nil)
@@ -1458,9 +1540,7 @@ func (d *downloader) downloadRangeOnce(ctx context.Context, out io.WriterAt, mir
 		return "", errors.New("invalid download mirror URL")
 	}
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", r.Offset, r.End))
-	if d.opts.downloadStdout {
-		req.Header.Set("Accept-Encoding", "identity")
-	}
+	req.Header.Set("Accept-Encoding", "identity")
 	if d.opts.password != "" {
 		req.Header.Set(headerDownloadPassword, d.opts.password)
 	}
@@ -1514,14 +1594,31 @@ func (d *downloader) downloadRangeOnce(ctx context.Context, out io.WriterAt, mir
 	if resp.ContentLength >= 0 && resp.ContentLength != r.Size {
 		return "", fmt.Errorf("mirror returned %d bytes for %d-byte range", resp.ContentLength, r.Size)
 	}
-	header := strings.TrimSpace(resp.Header.Get("Content-Range"))
-	if d.opts.downloadStdout {
-		encoding := strings.TrimSpace(resp.Header.Get("Content-Encoding"))
-		if resp.Uncompressed || len(resp.Header.Values("Content-Encoding")) > 1 || encoding != "" && !strings.EqualFold(encoding, "identity") {
-			return "", errors.New("mirror returned encoded stdout range")
+	// Legacy mirrors may omit ETag. If supplied, it identifies the same
+	// whole file as the plan, even for a single range. Reject before writing.
+	tags := resp.Header.Values("ETag")
+	if !validDownloadETag(tags, planETag) {
+		return "", errors.New("mirror returned a conflicting ETag")
+	}
+	// We request one range. A multipart envelope is not file data, even
+	// when its wire length happens to match the requested length.
+	for _, value := range resp.Header.Values("Content-Type") {
+		mediaType, _, _ := strings.Cut(value, ";")
+		if strings.EqualFold(strings.TrimSpace(mediaType), "multipart/byteranges") {
+			return "", errors.New("mirror returned multiple ranges for a single range")
 		}
+	}
+	encoding := strings.TrimSpace(resp.Header.Get("Content-Encoding"))
+	if resp.Uncompressed || len(resp.Header.Values("Content-Encoding")) > 1 || encoding != "" && !strings.EqualFold(encoding, "identity") {
+		return "", errors.New("mirror returned an encoded range")
+	}
+	header := strings.TrimSpace(resp.Header.Get("Content-Range"))
+	if len(resp.Header.Values("Content-Range")) > 1 {
+		return "", errors.New("mirror returned multiple Content-Range headers")
+	}
+	if d.opts.downloadStdout {
 		_, total, _ := strings.Cut(header, "/")
-		if header == "" || len(resp.Header.Values("Content-Range")) != 1 || strings.TrimSpace(total) == "*" {
+		if header == "" || strings.TrimSpace(total) == "*" {
 			return "", errors.New("mirror did not return an exact Content-Range for stdout")
 		}
 	}
@@ -1561,10 +1658,10 @@ func (d *downloader) downloadRangeOnce(ctx context.Context, out io.WriterAt, mir
 		return "", err
 	}
 	if n != r.Size {
-		return "", fmt.Errorf("mirror returned %d bytes for %d-byte range", n, r.Size)
+		return "", fmt.Errorf("mirror returned %d bytes for %d-byte range: %w", n, r.Size, io.ErrUnexpectedEOF)
 	}
-	// The limited reader stops at the range boundary, even if the HTTP
-	// message ends in an error. Verify it before committing a digest.
+	// A LimitReader cannot tell us whether the HTTP message ended cleanly.
+	// Check the framing before committing a digest or releasing stdout bytes.
 	var extra [1]byte
 	read, err := io.ReadFull(resp.Body, extra[:])
 	received += int64(read)
@@ -1574,44 +1671,54 @@ func (d *downloader) downloadRangeOnce(ctx context.Context, out io.WriterAt, mir
 	if err != io.EOF {
 		return "", err
 	}
-	if d.opts.downloadStdout {
-		success = true
-		return "", nil
+	// net/http populates trailers only at EOF, including unannounced ones.
+	// A trailer cannot redefine how the body was decoded or positioned.
+	if len(resp.Trailer) != 0 {
+		late := resp.Trailer.Values("ETag")
+		if len(late) > 0 && (len(tags) > 0 || !validDownloadETag(late, planETag)) {
+			return "", errors.New("mirror returned a conflicting ETag trailer")
+		}
+		if len(resp.Trailer.Values("Content-Range")) > 0 || len(resp.Trailer.Values("Content-Encoding")) > 0 {
+			return "", errors.New("mirror returned range metadata in trailers")
+		}
 	}
 	success = true
+	if hasher == nil {
+		return "", nil
+	}
 	return hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
 func validateDownloadContentRange(value string, r protocol.DownloadRange, planSize int64) error {
 	bad := func() error { return errors.New("mirror returned an invalid Content-Range") }
-	if !strings.HasPrefix(value, "bytes ") {
+	unit, spec, ok := strings.Cut(value, " ")
+	if !ok || !strings.EqualFold(unit, "bytes") {
 		return bad()
 	}
-	parts := strings.Split(strings.TrimPrefix(value, "bytes "), "/")
-	if len(parts) != 2 {
+	span, totalText, ok := strings.Cut(spec, "/")
+	if !ok {
 		return bad()
 	}
-	span := strings.Split(parts[0], "-")
-	if len(span) != 2 || strings.TrimSpace(span[1]) == "*" {
+	first, last, ok := strings.Cut(span, "-")
+	if !ok {
 		return bad()
 	}
-	start, err := strconv.ParseInt(strings.TrimSpace(span[0]), 10, 64)
+	start, err := strconv.ParseUint(first, 10, 63)
 	if err != nil {
 		return bad()
 	}
-	end, err := strconv.ParseInt(strings.TrimSpace(span[1]), 10, 64)
+	end, err := strconv.ParseUint(last, 10, 63)
 	if err != nil {
 		return bad()
 	}
-	if start != r.Offset || end != r.End || start < 0 || end < start {
+	if int64(start) != r.Offset || int64(end) != r.End || end < start {
 		return fmt.Errorf("mirror returned a mismatched Content-Range for bytes=%d-%d", r.Offset, r.End)
 	}
-	totalText := strings.TrimSpace(parts[1])
 	if totalText == "*" {
 		return nil
 	}
-	total, err := strconv.ParseInt(totalText, 10, 64)
-	if err != nil || total <= 0 || (planSize > 0 && total != planSize) {
+	total, err := strconv.ParseUint(totalText, 10, 63)
+	if err != nil || total <= end || (planSize > 0 && int64(total) != planSize) {
 		return bad()
 	}
 	return nil
@@ -2187,7 +2294,7 @@ func safeDownloadFileName(name string) string {
 	cleaned := strings.ReplaceAll(strings.TrimSpace(name), "\\", "/")
 	base := filepath.Base(cleaned)
 	switch base {
-	case "", ".", "/":
+	case "", ".", "..", "/":
 		return ""
 	default:
 		return base

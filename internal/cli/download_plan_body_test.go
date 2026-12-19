@@ -162,3 +162,29 @@ func TestFetchDownloadPlanPreservesStatusError(t *testing.T) {
 		t.Fatalf("error=%v, want status 503", err)
 	}
 }
+
+func TestFetchDownloadPlanRequiresExplicitSize(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		code int
+	}{
+		{`{}`, 200},
+		{`{"size":null}`, 200},
+		{`{"size":42,"size":0}`, 200},
+		{`{"size":0,"Size":null}`, 200},
+		{`{"size":0}`, 206},
+	} {
+		_, err := fetchPlanFromHandler(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(tc.code)
+			_, _ = w.Write([]byte(tc.body))
+		})
+		if err == nil || !permanentDownloadError(err) {
+			t.Errorf("HTTP %d %s: expected permanent failure, got %v", tc.code, tc.body, err)
+		}
+	}
+	plan := protocol.DownloadPlan{FileID: "Zero01", FileName: "empty", ChunkCount: 1,
+		Mirrors: []protocol.DownloadMirror{{URL: "https://mirror.example/data"}}}
+	if validateDownloadPlan(plan) == nil {
+		t.Fatal("accepted chunks for a zero-byte file")
+	}
+}

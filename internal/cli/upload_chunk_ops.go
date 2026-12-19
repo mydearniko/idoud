@@ -181,7 +181,15 @@ func (u *uploader) uploadChunkWithRetry(ctx context.Context, src *sourceFile, ch
 		urls,
 		"file",
 		func(reqCtx context.Context, attempt int) (string, int, error) {
-			return u.uploadChunkOnce(reqCtx, src, chunkIndex, finalChunk, attempt)
+			body, status, err := u.uploadChunkOnce(reqCtx, src, chunkIndex, finalChunk, attempt)
+			// Truncation can surface as a transport error. Check before
+			// retry or finalization recovery, not after the backoff.
+			if err != nil && !errors.Is(err, errUploadInputChanged) {
+				if inputErr := src.checkInput(); inputErr != nil {
+					return "", 0, inputErr
+				}
+			}
+			return body, status, err
 		},
 	)
 	if err == nil {
@@ -195,6 +203,9 @@ func (u *uploader) uploadEmptyWithRetry(ctx context.Context, src *sourceFile, ur
 	started := time.Now()
 	for attempt := 0; ; attempt++ {
 		body, status, err := u.uploadEmptyOnce(ctx, src, attempt)
+		if inputErr := src.checkInput(); inputErr != nil {
+			return inputErr
+		}
 		if err == nil {
 			urls.set(publicResultURL(body, u.opts.speedtest))
 			return nil
@@ -344,6 +355,9 @@ func (u *uploader) retryChunkUpload(
 			urls.set(publicResultURL(body, u.opts.speedtest))
 			success = true
 			return nil
+		}
+		if errors.Is(err, errUploadInputChanged) {
+			return err
 		}
 		lastErr = err
 		lastStatus = status
@@ -582,6 +596,11 @@ func (u *uploader) uploadPUTWithTimeout(
 	}
 	defer releaseRoute()
 	defer uploadBodyLease.releaseRequest()
+	// A part may have waited for a permit while the source changed. Check
+	// at dispatch, including buffered parts read from a redirected file.
+	if err := src.checkInput(); err != nil {
+		return "", 0, err
+	}
 	client := u.clientForUpload(chunkIndex, uploadBodyLease)
 	if client == nil {
 		return "", 0, errors.New("missing HTTP client")

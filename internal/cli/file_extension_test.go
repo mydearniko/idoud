@@ -168,7 +168,7 @@ func TestOpenStdinSourceDetectsNameAndReplaysPipe(t *testing.T) {
 	opts, _, err := parseFlags([]string{"--stdin", "--name", "hello"})
 	requireNoError(t, err, "")
 
-	src, cleanup, err := openStdinSource(reader, opts)
+	src, cleanup, err := openStdinSource(t.Context(), reader, opts)
 	requireNoError(t, err, "")
 
 	defer cleanup()
@@ -211,7 +211,7 @@ func TestKnownSizeStdinSniffDoesNotWaitForPipeClose(t *testing.T) {
 	}
 	opened := make(chan openResult, 1)
 	go func() {
-		src, cleanup, openErr := openStdinSource(reader, opts)
+		src, cleanup, openErr := openStdinSource(t.Context(), reader, opts)
 		opened <- openResult{src: src, cleanup: cleanup, err: openErr}
 	}()
 
@@ -242,7 +242,7 @@ func TestOpenFileSourceDetectsExtensionlessNameOverride(t *testing.T) {
 	opts, parsedPath, err := parseFlags([]string{"--name", "hello", filePath})
 	requireNoError(t, err, "")
 
-	src, cleanup, err := openSource(parsedPath, opts)
+	src, cleanup, err := openSource(t.Context(), parsedPath, opts)
 	requireNoError(t, err, "")
 
 	defer cleanup()

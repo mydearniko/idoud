@@ -502,6 +502,9 @@ func (u *uploader) upload(ctx context.Context, src *sourceFile) (finalURL string
 		u.logf("upload stage=prepare status=error duration=%s err=%v", time.Since(prepareStarted), err)
 		return "", err
 	}
+	if err := src.checkInputPath(); err != nil {
+		return "", err
+	}
 	u.logf("upload stage=prepare status=ok duration=%s", time.Since(prepareStarted))
 	u.configureUploadBodies(src)
 	u.configureUploadProgress(src)
@@ -536,6 +539,9 @@ func (u *uploader) upload(ctx context.Context, src *sourceFile) (finalURL string
 		if err := u.uploadEmptyWithRetry(ctx, src, urls); err != nil {
 			return "", err
 		}
+		if err := src.checkInputPath(); err != nil {
+			return "", err
+		}
 		finalURL := urls.get()
 		if err := u.finalizeIfNeeded(ctx, finalURL); err != nil {
 			return "", err
@@ -557,6 +563,9 @@ func (u *uploader) upload(ctx context.Context, src *sourceFile) (finalURL string
 		return "", err
 	}
 
+	if err := src.checkInputPath(); err != nil {
+		return "", err
+	}
 	finalURL = urls.get()
 	if proof.publicURL != "" && proof.publicURL == finalURL {
 		strictMarkReady()

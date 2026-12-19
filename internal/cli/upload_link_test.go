@@ -83,7 +83,7 @@ func TestUploadSharedLink(t *testing.T) {
 					opts.streamMemory = 9 * part // eight requests plus EOF lookahead
 				}
 				synctest.Test(t, func(t *testing.T) {
-					src, closeSource, err := openSource(path, opts)
+					src, closeSource, err := openSource(t.Context(), path, opts)
 					requireNoError(t, err, "open source: %v")
 					defer closeSource()
 					var mu sync.Mutex

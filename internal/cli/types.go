@@ -168,7 +168,7 @@ type sourceFile struct {
 	displayName             string
 	fromStdin               bool
 	archive                 bool
-	modTimeUnixNano         int64
+	input                   *uploadInput
 	committedChunks         map[int64]struct{}
 	committedMu             sync.Mutex
 }

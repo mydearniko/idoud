@@ -5,9 +5,40 @@ package cli
 import (
 	"os"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 const targetStdinPipeSize = 64 * 1024 * 1024
+
+// Inherited pipes can be blocking descriptors without Go deadline support.
+// Wait only for readability, not for a full chunk. The CLI is the sole reader;
+// cancellation must not close fd 0 or leave a goroutine consuming future data.
+func (p *stdinPipe) readPipe(dst []byte) (int, error) {
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	fd := int32(p.file.Fd())
+	if fd < 0 {
+		return 0, os.ErrClosed
+	}
+	fds := [1]unix.PollFd{{Fd: fd, Events: unix.POLLIN}}
+	for {
+		n, err := unix.Poll(fds[:], 100)
+		if p.ctx.Err() != nil {
+			return 0, p.ctx.Err()
+		}
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil {
+			return 0, err
+		}
+		if n > 0 {
+			return p.file.Read(dst)
+		}
+	}
+}
 
 func tuneStdinPipeBuffer(file *os.File) (before int, after int, changed bool) {
 	if file == nil {

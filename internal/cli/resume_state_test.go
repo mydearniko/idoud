@@ -16,11 +16,11 @@ func TestConfigureUploadResumeReusesKeyForSameFile(t *testing.T) {
 	requireNoError(t, err, "stat fixture: %v")
 
 	src := &sourceFile{
-		knownSize:       true,
-		size:            info.Size(),
-		uploadName:      "large.bin",
-		displayName:     filePath,
-		modTimeUnixNano: info.ModTime().UnixNano(),
+		knownSize:   true,
+		size:        info.Size(),
+		uploadName:  "large.bin",
+		displayName: filePath,
+		input:       &uploadInput{initial: info},
 	}
 
 	first := options{serverURL: "https://idoud.cc", uploadKey: randomUploadKey()}

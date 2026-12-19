@@ -36,7 +36,7 @@ func uploadResumeStatePath() (string, error) {
 }
 
 func uploadResumeIdentity(opts options, src *sourceFile) (string, error) {
-	if src == nil || src.fromStdin || !src.knownSize || strings.TrimSpace(src.displayName) == "" {
+	if src == nil || src.input == nil || src.fromStdin || !src.knownSize || strings.TrimSpace(src.displayName) == "" {
 		return "", nil
 	}
 	absPath, err := filepath.Abs(src.displayName)
@@ -49,9 +49,12 @@ func uploadResumeIdentity(opts options, src *sourceFile) (string, error) {
 		filepath.Clean(absPath),
 		src.uploadName,
 		strconv.FormatInt(src.size, 10),
-		strconv.FormatInt(src.modTimeUnixNano, 10),
+		strconv.FormatInt(src.input.initial.ModTime().UnixNano(), 10),
 		strconv.FormatInt(opts.downloadLimit, 10),
 		hex.EncodeToString(passwordSum[:]),
+	}
+	if version := inputVersion(src.input.initial); version != [4]uint64{} {
+		parts = append(parts, fmt.Sprint(version))
 	}
 	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
 	return hex.EncodeToString(sum[:]), nil

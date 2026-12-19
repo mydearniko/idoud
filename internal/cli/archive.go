@@ -20,7 +20,7 @@ import (
 const (
 	archiveCopyBufferSize       = 1024 * 1024
 	archiveCleanupGrace         = 250 * time.Millisecond
-	archivePrefetchMinFileBytes = int64(64 * 1024)
+	archiveMinSlotBytes         = int64(64 * 1024)
 	archivePrefetchMaxFileBytes = int64(32 * 1024 * 1024)
 	archivePrefetchMaxBytes     = int64(256 * 1024 * 1024)
 	multiArchiveUploadName      = "archive.tar.lz4"
@@ -30,6 +30,7 @@ type archivePathSpec struct {
 	inputPath string
 	absPath   string
 	rootName  string
+	initial   fs.FileInfo
 }
 
 func openArchiveSources(sourcePaths []string, opts options) (*sourceFile, func(), error) {
@@ -159,6 +160,7 @@ func prepareArchivePaths(sourcePaths []string) ([]archivePathSpec, error) {
 			inputPath: sourcePath,
 			absPath:   absPath,
 			rootName:  rootName,
+			initial:   info,
 		})
 	}
 	return paths, nil
@@ -250,31 +252,8 @@ type archivePrefetchPolicy struct {
 	maxFileBytes int64
 }
 
-type archivePrefetchResult struct {
-	data     []byte
-	err      error
-	consumed chan struct{}
-}
-
-type archivePrefetchJob struct {
-	filePath string
-	size     int64
-	result   chan<- archivePrefetchResult
-}
-
-type archiveOrderedEntry struct {
-	filePath string
-	header   *tar.Header
-	regular  bool
-	prefetch <-chan archivePrefetchResult
-}
-
 // automaticArchivePrefetchPolicy spends only a bounded fraction of current
-// memory headroom. Each worker owns at most one completed read because result
-// delivery is unbuffered, so workers*maxFileBytes is a hard userspace bound.
-// Small machines retain a tiny read-ahead window; large machines can overlap
-// random file reads without allowing archive buffering to crowd out upload
-// request bodies.
+// memory headroom. Each reader contributes one slot capped at maxFileBytes.
 func automaticArchivePrefetchPolicy(available int64, gomaxprocs int) archivePrefetchPolicy {
 	if gomaxprocs < 1 {
 		gomaxprocs = 1
@@ -310,16 +289,16 @@ func automaticArchivePrefetchPolicy(available int64, gomaxprocs int) archivePref
 	if budget > archivePrefetchMaxBytes {
 		budget = archivePrefetchMaxBytes
 	}
-	if budget < archivePrefetchMinFileBytes {
+	if budget < archiveMinSlotBytes {
 		return archivePrefetchPolicy{}
 	}
 	maxFileBytes := budget / int64(workers)
 	if maxFileBytes > archivePrefetchMaxFileBytes {
 		maxFileBytes = archivePrefetchMaxFileBytes
 	}
-	if maxFileBytes < archivePrefetchMinFileBytes {
-		workers = int(budget / archivePrefetchMinFileBytes)
-		maxFileBytes = archivePrefetchMinFileBytes
+	if maxFileBytes < archiveMinSlotBytes {
+		workers = int(budget / archiveMinSlotBytes)
+		maxFileBytes = archiveMinSlotBytes
 	}
 	if workers < 1 {
 		return archivePrefetchPolicy{}
@@ -332,7 +311,7 @@ func writeTarPaths(ctx context.Context, tarWriter *tar.Writer, paths []archivePa
 		return errMissingInput
 	}
 	policy := automaticArchivePrefetchPolicy(streamMemoryAvailable(), runtime.GOMAXPROCS(0))
-	if policy.workers <= 0 || policy.maxFileBytes < archivePrefetchMinFileBytes {
+	if policy.workers <= 0 || policy.maxFileBytes < archiveMinSlotBytes {
 		return writeTarPathsSequential(ctx, tarWriter, paths)
 	}
 	return writeTarPathsPrefetched(ctx, tarWriter, paths, policy)
@@ -342,239 +321,123 @@ func writeTarPathPrefetched(ctx context.Context, tarWriter *tar.Writer, sourcePa
 	return writeTarPathsPrefetched(ctx, tarWriter, []archivePathSpec{{absPath: sourcePath, rootName: rootName}}, policy)
 }
 
-func writeTarPathsPrefetched(ctx context.Context, tarWriter *tar.Writer, paths []archivePathSpec, policy archivePrefetchPolicy) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if len(paths) == 0 {
-		return errMissingInput
-	}
-	prefetchCtx, cancel := context.WithCancel(ctx)
-
-	jobs := make(chan archivePrefetchJob)
-	entries := make(chan archiveOrderedEntry, policy.workers*4)
-	walkResult := make(chan error, 1)
-	var wg sync.WaitGroup
-	for range policy.workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			archivePrefetchWorker(prefetchCtx, jobs)
-		}()
-	}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		err := walkArchivePaths(prefetchCtx, paths, policy.maxFileBytes, entries, jobs)
-		close(jobs)
-		close(entries)
-		walkResult <- err
-	}()
-	defer func() {
-		cancel()
-		wg.Wait()
-	}()
-
-	copyBuffer := make([]byte, archiveCopyBufferSize)
-	for entry := range entries {
-		if err := prefetchCtx.Err(); err != nil {
-			return err
-		}
-		if err := tarWriter.WriteHeader(entry.header); err != nil {
-			return fmt.Errorf("write tar header for %q: %w", entry.filePath, err)
-		}
-		if !entry.regular {
-			continue
-		}
-
-		if entry.prefetch != nil {
-			select {
-			case <-prefetchCtx.Done():
-				return prefetchCtx.Err()
-			case result := <-entry.prefetch:
-				if result.err != nil {
-					close(result.consumed)
-					return result.err
-				}
-				written, err := tarWriter.Write(result.data)
-				close(result.consumed)
-				if err != nil {
-					return fmt.Errorf("write prefetched %q while archiving: %w", entry.filePath, err)
-				}
-				if int64(written) != entry.header.Size {
-					return fmt.Errorf("file %q changed while archiving: read %d of %d bytes", entry.filePath, written, entry.header.Size)
-				}
-			}
-			continue
-		}
-		if err := writeArchiveFileDirect(prefetchCtx, tarWriter, entry.filePath, entry.header.Size, copyBuffer); err != nil {
-			return err
-		}
-	}
-	if err := <-walkResult; err != nil {
-		return err
-	}
-	return nil
-}
-
-func archivePrefetchWorker(ctx context.Context, jobs <-chan archivePrefetchJob) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case job, ok := <-jobs:
-			if !ok {
-				return
-			}
-			result := readArchiveFile(ctx, job.filePath, job.size)
-			result.consumed = make(chan struct{})
-			select {
-			case job.result <- result:
-			case <-ctx.Done():
-				return
-			}
-			select {
-			case <-result.consumed:
-			case <-ctx.Done():
-				return
-			}
-		}
-	}
-}
-
-func buildArchiveHeader(sourcePath, rootName, filePath string, entry fs.DirEntry) (*tar.Header, bool, error) {
+// Only regular entries need a content read. Keep their original metadata
+// with the header, even if a queue separates the walk from the read.
+func buildArchiveHeader(spec archivePathSpec, filePath string, entry fs.DirEntry) (*tar.Header, fs.FileInfo, error) {
 	info, err := entry.Info()
 	if err != nil {
-		return nil, false, fmt.Errorf("stat %q: %w", filePath, err)
+		return nil, nil, fmt.Errorf("stat %q: %w", filePath, err)
+	}
+	if filePath == spec.absPath && spec.initial != nil {
+		if err := checkArchiveFile(filePath, spec.initial, info); err != nil {
+			return nil, nil, err
+		}
 	}
 	if info.Mode()&os.ModeSocket != 0 {
 		// Sockets have no persistent payload and are not representable in a
 		// portable tar archive. This matches conventional tar behavior.
-		return nil, false, nil
+		return nil, nil, nil
 	}
 
 	linkTarget := ""
 	if info.Mode()&os.ModeSymlink != 0 {
 		linkTarget, err = os.Readlink(filePath)
 		if err != nil {
-			return nil, false, fmt.Errorf("read symlink %q: %w", filePath, err)
+			return nil, nil, fmt.Errorf("read symlink %q: %w", filePath, err)
 		}
 	}
 	header, err := tar.FileInfoHeader(info, linkTarget)
 	if err != nil {
-		return nil, false, fmt.Errorf("create tar header for %q: %w", filePath, err)
+		return nil, nil, fmt.Errorf("create tar header for %q: %w", filePath, err)
 	}
-	rel, err := filepath.Rel(sourcePath, filePath)
+	// The default tar writer rounds to the nearest second, which can put
+	// newly created files in the future during immediate extraction.
+	header.ModTime = header.ModTime.Truncate(time.Second)
+	rel, err := filepath.Rel(spec.absPath, filePath)
 	if err != nil {
-		return nil, false, fmt.Errorf("resolve archive path for %q: %w", filePath, err)
+		return nil, nil, fmt.Errorf("resolve archive path for %q: %w", filePath, err)
 	}
-	header.Name = rootName
+	header.Name = spec.rootName
 	if rel != "." {
-		header.Name = path.Join(rootName, filepath.ToSlash(rel))
+		rel = filepath.ToSlash(rel)
+		// A literal backslash on Unix could alias a different entry or a
+		// parent component when extracted on Windows. Do not silently rename it.
+		if strings.ContainsRune(rel, '\\') {
+			return nil, nil, fmt.Errorf("ambiguous backslash in archive path %q", filePath)
+		}
+		header.Name = path.Join(spec.rootName, rel)
 	}
 	if info.IsDir() && !strings.HasSuffix(header.Name, "/") {
 		header.Name += "/"
 	}
-	return header, info.Mode().IsRegular(), nil
+	if !info.Mode().IsRegular() {
+		return header, nil, nil
+	}
+	return header, info, nil
 }
 
-func walkArchivePaths(ctx context.Context, paths []archivePathSpec, maxPrefetchBytes int64, entries chan<- archiveOrderedEntry, jobs chan<- archivePrefetchJob) error {
-	for _, archivePath := range paths {
-		if err := walkArchiveEntries(ctx, archivePath.absPath, archivePath.rootName, maxPrefetchBytes, entries, jobs); err != nil {
-			return err
+func checkArchiveFile(name string, expected, actual fs.FileInfo) error {
+	if expected.Mode().Type() != actual.Mode().Type() || !os.SameFile(expected, actual) {
+		return fmt.Errorf("file %q replaced while archiving", name)
+	}
+	if expected.Mode().IsRegular() {
+		if actual.Size() < expected.Size() {
+			return fmt.Errorf("file %q shrank while archiving: %w", name, io.ErrUnexpectedEOF)
+		}
+		if actual.Size() != expected.Size() || !actual.ModTime().Equal(expected.ModTime()) {
+			return fmt.Errorf("file %q changed while archiving", name)
 		}
 	}
 	return nil
 }
 
-func walkArchiveEntries(ctx context.Context, sourcePath, rootName string, maxPrefetchBytes int64, entries chan<- archiveOrderedEntry, jobs chan<- archivePrefetchJob) error {
-	return filepath.WalkDir(sourcePath, func(filePath string, entry fs.DirEntry, walkErr error) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if walkErr != nil {
-			return fmt.Errorf("walk %q: %w", filePath, walkErr)
-		}
-
-		header, regular, err := buildArchiveHeader(sourcePath, rootName, filePath, entry)
-		if err != nil {
-			return err
-		}
-		if header == nil {
-			return nil
-		}
-
-		ordered := archiveOrderedEntry{filePath: filePath, header: header, regular: regular}
-		var job archivePrefetchJob
-		eligible := regular &&
-			header.Size >= archivePrefetchMinFileBytes &&
-			header.Size <= maxPrefetchBytes &&
-			header.Size <= int64(int(^uint(0)>>1))
-		if eligible {
-			result := make(chan archivePrefetchResult)
-			ordered.prefetch = result
-			job = archivePrefetchJob{filePath: filePath, size: header.Size, result: result}
-		}
-
-		select {
-		case entries <- ordered:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-		if eligible {
-			select {
-			case jobs <- job:
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		}
-		return nil
-	})
+func openArchiveFile(name string, expected fs.FileInfo) (*os.File, error) {
+	f, err := os.OpenFile(name, archiveReadFlags, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open %q while archiving: %w", name, err)
+	}
+	info, err := f.Stat()
+	if err == nil {
+		err = checkArchiveFile(name, expected, info)
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
-func readArchiveFile(ctx context.Context, filePath string, size int64) archivePrefetchResult {
-	if size < 0 || size > int64(int(^uint(0)>>1)) {
-		return archivePrefetchResult{err: fmt.Errorf("invalid archive file size for %q: %d", filePath, size)}
-	}
-	file, err := os.Open(filePath)
-	if err != nil {
-		return archivePrefetchResult{err: fmt.Errorf("open %q while archiving: %w", filePath, err)}
-	}
-	data := make([]byte, int(size))
-	written, readErr := io.ReadFull(&archiveContextReader{ctx: ctx, reader: file}, data)
-	closeErr := file.Close()
+// Recheck the path while the original descriptor is still open. Reading
+// exactly the advertised length alone misses appends and replacements.
+func finishArchiveFile(f *os.File, expected fs.FileInfo, readErr error) error {
 	if readErr != nil {
-		return archivePrefetchResult{err: fmt.Errorf("read %q while archiving: %w", filePath, readErr)}
+		_ = f.Close()
+		return fmt.Errorf("read %q while archiving: %w", f.Name(), readErr)
+	}
+	info, err := os.Lstat(f.Name())
+	closeErr := f.Close()
+	if err != nil {
+		return err
 	}
 	if closeErr != nil {
-		return archivePrefetchResult{err: fmt.Errorf("close %q while archiving: %w", filePath, closeErr)}
+		return fmt.Errorf("close %q while archiving: %w", f.Name(), closeErr)
 	}
-	if int64(written) != size {
-		return archivePrefetchResult{err: fmt.Errorf("file %q changed while archiving: read %d of %d bytes", filePath, written, size)}
-	}
-	return archivePrefetchResult{data: data}
+	return checkArchiveFile(f.Name(), expected, info)
 }
 
-func writeArchiveFileDirect(ctx context.Context, tarWriter *tar.Writer, filePath string, size int64, copyBuffer []byte) error {
-	file, err := os.Open(filePath)
+func writeArchiveFileDirect(ctx context.Context, tarWriter *tar.Writer, filePath string, expected fs.FileInfo, copyBuffer []byte) error {
+	file, err := openArchiveFile(filePath, expected)
 	if err != nil {
-		return fmt.Errorf("open %q while archiving: %w", filePath, err)
+		return err
 	}
 	written, copyErr := io.CopyBuffer(tarWriter, &archiveContextReader{
 		ctx:    ctx,
-		reader: io.LimitReader(file, size),
+		reader: io.LimitReader(file, expected.Size()),
 	}, copyBuffer)
-	closeErr := file.Close()
-	if copyErr != nil {
-		return fmt.Errorf("read %q while archiving: %w", filePath, copyErr)
+	if copyErr == nil && written != expected.Size() {
+		copyErr = io.ErrUnexpectedEOF
 	}
-	if closeErr != nil {
-		return fmt.Errorf("close %q while archiving: %w", filePath, closeErr)
-	}
-	if written != size {
-		return fmt.Errorf("file %q changed while archiving: read %d of %d bytes", filePath, written, size)
-	}
-	return nil
+	return finishArchiveFile(file, expected, copyErr)
 }
 
 func writeTarPathSequential(ctx context.Context, tarWriter *tar.Writer, sourcePath, rootName string) error {
@@ -587,15 +450,15 @@ func writeTarPathsSequential(ctx context.Context, tarWriter *tar.Writer, paths [
 	}
 	copyBuffer := make([]byte, archiveCopyBufferSize)
 	for _, archivePath := range paths {
-		if err := writeTarPathSequentialWithBuffer(ctx, tarWriter, archivePath.absPath, archivePath.rootName, copyBuffer); err != nil {
+		if err := writeTarPathSequentialWithBuffer(ctx, tarWriter, archivePath, copyBuffer); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func writeTarPathSequentialWithBuffer(ctx context.Context, tarWriter *tar.Writer, sourcePath, rootName string, copyBuffer []byte) error {
-	return filepath.WalkDir(sourcePath, func(filePath string, entry fs.DirEntry, walkErr error) error {
+func writeTarPathSequentialWithBuffer(ctx context.Context, tarWriter *tar.Writer, spec archivePathSpec, copyBuffer []byte) error {
+	return filepath.WalkDir(spec.absPath, func(filePath string, entry fs.DirEntry, walkErr error) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -603,7 +466,7 @@ func writeTarPathSequentialWithBuffer(ctx context.Context, tarWriter *tar.Writer
 			return fmt.Errorf("walk %q: %w", filePath, walkErr)
 		}
 
-		header, regular, err := buildArchiveHeader(sourcePath, rootName, filePath, entry)
+		header, regular, err := buildArchiveHeader(spec, filePath, entry)
 		if err != nil {
 			return err
 		}
@@ -613,10 +476,10 @@ func writeTarPathSequentialWithBuffer(ctx context.Context, tarWriter *tar.Writer
 		if err := tarWriter.WriteHeader(header); err != nil {
 			return fmt.Errorf("write tar header for %q: %w", filePath, err)
 		}
-		if !regular {
+		if regular == nil {
 			return nil
 		}
-		return writeArchiveFileDirect(ctx, tarWriter, filePath, header.Size, copyBuffer)
+		return writeArchiveFileDirect(ctx, tarWriter, filePath, regular, copyBuffer)
 	})
 }
 

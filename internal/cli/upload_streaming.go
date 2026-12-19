@@ -50,8 +50,11 @@ func (u *uploader) newPreparedStreamDispatcher(
 	}
 	// An archive producer may stop supplying bytes while a worker fails.
 	// The consumer owns this pipe, not arbitrary readers such as os.Stdin.
-	if pipe, ok := src.stream.(*io.PipeReader); ok {
+	switch pipe := src.stream.(type) {
+	case *io.PipeReader:
 		d.stopReadInterrupt = context.AfterFunc(ctx, func() { _ = pipe.CloseWithError(ctx.Err()) })
+	case *stdinPipe:
+		pipe.ctx = ctx
 	}
 	if workers > 0 {
 		d.adaptive = newAdaptiveStreamController(u, workers, u.opts.chunkSize)
@@ -303,6 +306,9 @@ readLoop:
 		return "", errors.New("final chunk is missing")
 	}
 
+	if err := src.checkInput(); err != nil {
+		return "", err
+	}
 	finalURL := d.urls.get()
 	if err := u.finalizeIfNeeded(d.ctx, finalURL); err != nil {
 		return "", err

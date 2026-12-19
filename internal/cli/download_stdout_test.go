@@ -152,6 +152,46 @@ func TestDownloadStdoutOrderedMultiRange(t *testing.T) {
 	failIf(t, !bytes.Equal(buf.Bytes(), payload), "stdout=%q want %q", buf.Bytes(), payload)
 }
 
+func TestDownloadRetriesOnlyTruncatedTail(t *testing.T) {
+	for _, stdout := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stdout=%t", stdout), func(t *testing.T) {
+			payload := []byte("0123456789abcdeflast")
+			srv := &stdoutTestServer{payload: payload, order: stdoutTestRanges(payload, 8)}
+			var hits [3]atomic.Int32
+			srv.body = func(r protocol.DownloadRange, w http.ResponseWriter) {
+				attempt := hits[r.Index].Add(1)
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", r.Offset, r.End, len(payload)))
+				w.Header().Set("Content-Length", strconv.FormatInt(r.Size, 10))
+				w.WriteHeader(http.StatusPartialContent)
+				if r.Index == 2 && attempt == 1 {
+					_, _ = io.WriteString(w, "bad")
+					return
+				}
+				_, _ = w.Write(payload[r.Offset : r.End+1])
+			}
+			srv.start(t, "Tail01", "tail.bin")
+			plan := protocol.DownloadPlan{
+				FileID: "Tail01", FileName: "tail.bin", Size: int64(len(payload)), Ranges: srv.order,
+				Mirrors: []protocol.DownloadMirror{{URL: srv.server.URL + "/Tail01/tail.bin", SupportsRange: true, MaxParallel: 3}},
+			}
+			d := &downloader{opts: options{parallel: 3, retries: 1, requestTimeout: time.Second, downloadStdout: stdout}, client: srv.server.Client()}
+			var got bytes.Buffer
+			if stdout {
+				requireNoError(t, d.downloadPlanToStdout(t.Context(), plan, &got), "stdout: %v")
+			} else {
+				dst := &downloadDestination{path: t.TempDir() + "/tail.bin"}
+				requireNoError(t, d.downloadPlanToFile(t.Context(), plan, dst), "file: %v")
+				data, err := os.ReadFile(dst.path)
+				requireNoError(t, err, "read: %v")
+				got.Write(data)
+			}
+			if !bytes.Equal(got.Bytes(), payload) || hits[0].Load() != 1 || hits[1].Load() != 1 || hits[2].Load() != 2 {
+				t.Fatalf("output=%q requests=%d/%d/%d", got.Bytes(), hits[0].Load(), hits[1].Load(), hits[2].Load())
+			}
+		})
+	}
+}
+
 func TestDownloadStdoutRejectsInvalidRangeResponses(t *testing.T) {
 	payload := []byte("abcdefghijklmnopqrstuvwxyz")
 	cases := []struct {
@@ -209,6 +249,56 @@ func TestDownloadStdoutRejectsInvalidRangeResponses(t *testing.T) {
 			}, &buf)
 			if err == nil || buf.Len() != 0 {
 				t.Fatalf("%s: err=%v, stdout=%q; want failure without output", tc.name, err, buf.Bytes())
+			}
+		})
+	}
+}
+
+func TestDownloadStdoutRangeMetadata(t *testing.T) {
+	const tag = `"current"`
+	for _, tc := range []struct {
+		name    string
+		header  string
+		trailer []string
+		valid   bool
+	}{
+		{"matching", "", []string{tag}, true},
+		{"stale", "", []string{`"old"`}, false},
+		{"duplicate", "", []string{tag, tag}, false},
+		{"both", tag, []string{tag}, false},
+		{"multipart", tag, nil, false},
+		{"signed", tag, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				w.Header().Set("Content-Range", "ByTeS 0-3/4")
+				if tc.name == "signed" {
+					w.Header().Set("Content-Range", "bytes +0-3/4")
+				}
+				if tc.name == "multipart" {
+					w.Header().Set("Content-Type", "multipart/byteranges; boundary=x")
+				}
+				if tc.header != "" {
+					w.Header().Set("ETag", tc.header)
+				}
+				if len(tc.trailer) > 0 {
+					w.Header().Set("Trailer", "ETag")
+				}
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = io.WriteString(w, "data")
+				for _, v := range tc.trailer {
+					w.Header().Add("ETag", v)
+				}
+			}))
+			defer server.Close()
+			d := downloader{opts: options{parallel: 1, requestTimeout: time.Second, downloadStdout: true}, client: server.Client()}
+			plan := protocol.DownloadPlan{Size: 4, ETag: tag,
+				Mirrors: []protocol.DownloadMirror{{URL: server.URL, SupportsRange: true}},
+				Ranges:  []protocol.DownloadRange{{End: 3, Size: 4}}}
+			var buf bytes.Buffer
+			err := d.downloadPlanToStdout(t.Context(), plan, &buf)
+			if tc.valid && (err != nil || buf.String() != "data") || !tc.valid && (err == nil || buf.Len() != 0) {
+				t.Fatalf("output=%q, err=%v", buf.Bytes(), err)
 			}
 		})
 	}

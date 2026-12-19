@@ -95,18 +95,40 @@ its existing `--verbose` meaning.
   relay, not the normal data path.
 - Normal-file uploads keep a small local resume token. Re-running the same
   command reuses the existing upload and skips chunks already stored by the
-  provider.
-- Uploads start with one part at a time. Fast writes open more lanes; slow
-  writes or retries reduce them. Waiting for storage confirmation doesn't
-  occupy a writer. `-p` sets the ceiling; `-b` sets a fixed writer limit
-  instead of adapting. For a very unstable connection, try `idoud -b 1 -z .`.
+  provider. Keep the file unchanged until the upload finishes. If the CLI
+  detects a change, it stops without printing a link. On Linux, replacing
+  the file or changing its metadata also resets automatic upload resume,
+  even if the file size and modification time are unchanged. Older Linux
+  resume tokens are not reused.
+- Uploads start with one part at a time. The CLI measures how long full parts
+  take to write and raises concurrency gradually. Fast writes also allow
+  `-z` and stdin to read ahead before the first storage confirmation. The
+  queue grows with the number of parts still awaiting confirmation, even
+  with one writer. Stream memory and server limits still apply. Slow writes
+  and retries reduce concurrency.
+  `-p` sets the ceiling; `-b` sets a fixed writer limit instead of adapting.
+  For a very unstable connection, try `idoud -b 1 -z .`.
 - Downloads fetch independent byte ranges from the plan's mirrors and write
   directly to a persistent `.idoud.part` file. Re-running the command skips
-  verified ranges and atomically promotes the file when complete.
+  verified ranges and atomically promotes the file when complete. A changed,
+  newly supplied or removed ETag forces a fresh download. Local file errors
+  stop the transfer instead of triggering network retries.
+  The plan must include an explicit, unambiguous file size, even for an
+  empty file. If a mirror returns a different ETag from the plan or multiple
+  ETags (including HTTP trailers), the CLI discards that response and tries
+  another eligible mirror. A multipart response cannot replace a single range.
+  A second download to the same destination stops before fetching any ranges
+  while the first is writing. Leave its `.idoud.lock` file in place.
+  The destination must be a regular file or a new path. If it changes during
+  a transfer, the CLI stops before replacing it. Check your local edits before
+  rerunning the command: a new invocation can replace the existing file.
+  Use `-O` to choose another name for files ending in `.idoud.part`,
+  `.idoud.part.json`, or `.idoud.lock`; these suffixes are reserved.
   `--download-output -` instead writes raw bytes in file order to stdout,
   with no payload files or checkpoint. It cannot be combined with `--output`,
   `--json`, or `--resume-timeout`. Progress and errors go to stderr. On failure
   stdout may already contain a prefix; check the command's exit status.
+  On Linux, Ctrl+C also stops a write to a full pipe when the reader is idle.
 - Transfers retry interruptions for 24 hours by default (`--resume-timeout`).
   Upload preparation stops immediately if the server certificate cannot be verified.
   Upload requests normally have two minutes, or 95 seconds for the final
@@ -128,6 +150,12 @@ its existing `--verbose` meaning.
   or dropping stream bytes. Compound tar compression is recognized for Gzip,
   Bzip2, and LZ4 (for example `.tar.lz4`); unknown binary data safely falls
   back to `.bin`. Supplying an extension skips inspection entirely.
+  For unknown-size input the first byte of the next part lets the CLI send
+  the preceding part. It does not wait for two full parts. A read error
+  from stdin or the archive producer stops the upload without a link.
+  Redirected regular files start at the current input position, including
+  for type detection. On Linux, an idle pipe does not block cancellation or
+  keep the CLI waiting after a permanent upload error.
 - `-z`/`--archive` accepts one or more paths and streams one standards-compatible
   `.tar.lz4` archive directly into the uploader without creating a temporary
   archive. This includes commands such as `idoud -z *`; Unix shells expand the
@@ -138,10 +166,14 @@ its existing `--verbose` meaning.
   Absolute source paths are never stored in the tar, symlinks are preserved
   rather than followed, and conflicting top-level names are rejected before an
   upload starts. LZ4 compression runs concurrently across the available CPU
-  capacity. One ordered read-ahead stage overlaps independent file reads across
-  all operands while preserving byte-identical tar order; its worker count and
-  hard RAM bound scale down from live OS/container headroom, and very-low-memory
-  systems use the sequential path.
+  capacity. The CLI reads files ahead in parallel, including files smaller
+  than 64 KiB, and reuses their buffers in tar order. Larger files that do
+  not fit a buffer stream directly. Read-ahead scales down with available
+  memory and switches to sequential reads on very-low-memory systems.
+  If a regular file changes size or modification time, or is replaced between
+  inspection and reading, the upload stops rather than returning a partial
+  archive. This is not a filesystem snapshot. Nested names containing literal
+  backslashes are rejected because Windows treats them as path separators.
 - Diagnostics go to stderr. Successful machine-readable output stays isolated
   on stdout.
 - Interactive terminals get a compact idoud-styled transfer display on stderr.

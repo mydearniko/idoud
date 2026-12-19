@@ -813,7 +813,11 @@ func parseByteSize(raw string) (int64, error) {
 	}
 
 	total := num * multiplier
-	if total > float64(math.MaxInt64) {
+	if total < 1 {
+		return 0, errors.New("value must be at least one byte")
+	}
+	// MaxInt64 rounds up to 2^63 as a float, outside the int64 range.
+	if total >= float64(math.MaxInt64) {
 		return 0, errors.New("value is too large")
 	}
 	return int64(total), nil
@@ -963,6 +967,11 @@ func finalizationAlreadyCompletedResponse(status int, err error) bool {
 func (u *uploader) tryRecoverFinalization(ctx context.Context, urls *urlCapture, status int, requestErr error, wait time.Duration) (bool, error) {
 	if (!finalizationUncertainStatus(status) && !finalizationAlreadyCompletedResponse(status, requestErr)) || wait <= 0 || urls == nil {
 		return false, nil
+	}
+	// A sibling may have canceled a queued final PUT after a local input
+	// failure. No response was lost in that case: don't issue a finalize.
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
 	publicURL := urls.get()
 	if strings.TrimSpace(publicURL) == "" {
