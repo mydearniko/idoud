@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -27,6 +26,8 @@ type preparedStreamDispatcher struct {
 	upload     func(context.Context, *sourceFile, preparedChunk, bool, *urlCapture) error
 	wg         sync.WaitGroup
 	finalErrCh chan error
+
+	stopReadInterrupt func() bool
 }
 
 func (u *uploader) newPreparedStreamDispatcher(
@@ -47,6 +48,11 @@ func (u *uploader) newPreparedStreamDispatcher(
 		errCh:  make(chan error, 1),
 		upload: upload,
 	}
+	// An archive producer may stop supplying bytes while a worker fails.
+	// The consumer owns this pipe, not arbitrary readers such as os.Stdin.
+	if pipe, ok := src.stream.(*io.PipeReader); ok {
+		d.stopReadInterrupt = context.AfterFunc(ctx, func() { _ = pipe.CloseWithError(ctx.Err()) })
+	}
 	if workers > 0 {
 		d.adaptive = newAdaptiveStreamController(u, workers, u.opts.chunkSize)
 		d.pool = d.adaptive.pool
@@ -64,6 +70,9 @@ func (u *uploader) newPreparedStreamDispatcher(
 // close cancels the shared context and releases the adaptive controller slot
 // when this dispatcher installed one.
 func (d *preparedStreamDispatcher) close() {
+	if d.stopReadInterrupt != nil {
+		d.stopReadInterrupt()
+	}
 	d.cancel()
 	if d.adaptive != nil {
 		d.u.streamAdaptive = nil
@@ -152,6 +161,9 @@ func (d *preparedStreamDispatcher) join(readErr error) error {
 	default:
 	}
 	if err := preferredConcurrentUploadError(finalErr, workerErr); err != nil {
+		if isContextErr(err) && readErr != nil && !isContextErr(readErr) {
+			return readErr
+		}
 		return err
 	}
 	if readErr != nil {
@@ -236,18 +248,26 @@ readLoop:
 		}
 
 		readStart := time.Now()
-		_, readErr := io.ReadFull(src.stream, buf[:int(expected)])
+		n, readErr := readStreamPart(d.ctx, src.stream, buf[:int(expected)], nil)
+		if readErr == io.EOF {
+			switch {
+			case n == int(expected) && expected == remaining:
+				readErr = nil
+			case n > 0:
+				readErr = io.ErrUnexpectedEOF
+			}
+		}
 		if delta, dbg := time.Since(readStart), u.dbg; dbg != nil {
 			debugRecordDuration(&dbg.readNanos, &dbg.readCount, &dbg.readMaxNanos, delta)
 		}
 		if readErr != nil {
 			d.pool.release(buf)
-			d.cancel()
 			if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
 				d.publish(fmt.Errorf("stdin ended before --stdin-size (%d bytes): %w", src.size, readErr))
 			} else {
 				d.publish(fmt.Errorf("read stdin chunk %d failed: %w", idx, readErr))
 			}
+			d.cancel()
 			break readLoop
 		}
 		u.debugAddRead(expected)
@@ -343,8 +363,68 @@ func (u *uploader) uploadPreparedChunkOnceWithContentRange(
 	if finalChunk {
 		timeout = u.opts.finalChunkTimeout
 	}
-	reader := bytes.NewReader(chunk.buf[:chunk.size])
+	// A transport can return an early response and continue reading the
+	// request asynchronously. Detach it before the pool reuses this slice.
+	reader := &preparedBody{data: chunk.buf[:chunk.size]}
+	defer reader.detach()
 	return u.uploadPUTWithTimeout(ctx, timeout, src, reader, int64(chunk.size), contentRange, chunk.index, finalChunk, setFinalChunkHeader, attempt)
+}
+
+type preparedBody struct {
+	mu   sync.Mutex
+	data []byte
+}
+
+func (r *preparedBody) Read(dst []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(dst, r.data)
+	r.data = r.data[n:]
+	return n, nil
+}
+
+func (r *preparedBody) detach() {
+	r.mu.Lock()
+	r.data = nil
+	r.mu.Unlock()
+}
+
+// Unlike io.ReadFull, preserve producer errors returned with the last byte
+// and distinguish clean EOF from an explicit (possibly wrapped) short read.
+func readStreamPart(ctx context.Context, src io.Reader, dst []byte, onData func()) (int, error) {
+	n, empty := 0, 0
+	for n < len(dst) {
+		if err := ctx.Err(); err != nil {
+			return n, err
+		}
+		m, err := src.Read(dst[n:])
+		n += m
+		if ctx.Err() != nil {
+			return n, ctx.Err()
+		}
+		if err != nil && err != io.EOF {
+			return n, err
+		}
+		if m > 0 && onData != nil {
+			onData()
+			onData = nil
+		}
+		if err == io.EOF {
+			return n, io.EOF
+		}
+		if m == 0 {
+			empty++
+			if empty >= 100 {
+				return n, io.ErrNoProgress
+			}
+		} else {
+			empty = 0
+		}
+	}
+	return n, nil
 }
 
 // stdinScatterResult carries a chunk from the scatter-read goroutine to the
@@ -357,10 +437,8 @@ type stdinScatterResult struct {
 	err   error // non-nil on read failure
 }
 
-// scatterReadStdin reads from stdin directly into pool-allocated planned-size
-// chunk buffers using io.ReadFull. With the large pipe buffer, each ReadFull
-// usually completes in a small number of read() syscalls.
-// One completed chunk is always held back so the final chunk can be tagged.
+// Hold back a completed chunk only until the first byte of the next one
+// proves it isn't final. Slow producers need not fill two chunks to start.
 func (u *uploader) scatterReadStdin(
 	ctx context.Context,
 	src io.Reader,
@@ -418,7 +496,7 @@ func (u *uploader) scatterReadStdin(
 
 		// Read directly into the chunk buffer without an intermediate copy.
 		readStart := time.Now()
-		n, err := io.ReadFull(src, buf[:chunkSize])
+		n, err := readStreamPart(ctx, src, buf[:chunkSize], flushPending)
 		if d, dbg := time.Since(readStart), u.dbg; dbg != nil {
 			debugRecordDuration(&dbg.readNanos, &dbg.readCount, &dbg.readMaxNanos, d)
 		}
@@ -430,7 +508,6 @@ func (u *uploader) scatterReadStdin(
 		switch {
 		case err == nil:
 			// Full chunk read (n == chunkSize).
-			flushPending()
 			pending = &stdinScatterResult{
 				chunk: preparedChunk{
 					index: chunkIdx,
@@ -442,10 +519,9 @@ func (u *uploader) scatterReadStdin(
 			offset += int64(chunkSize)
 			chunkIdx++
 
-		case errors.Is(err, io.ErrUnexpectedEOF):
-			// Partial read then EOF — this is the final chunk.
+		case err == io.EOF && n > 0:
+			// The producer returned its last bytes and a clean EOF.
 			u.debugMarkStdinClosed(true)
-			flushPending()
 			out <- stdinScatterResult{
 				chunk: preparedChunk{
 					index: chunkIdx,
@@ -457,7 +533,7 @@ func (u *uploader) scatterReadStdin(
 			}
 			return
 
-		case errors.Is(err, io.EOF):
+		case err == io.EOF:
 			// EOF with zero bytes — stdin ended on a chunk boundary.
 			u.debugMarkStdinClosed(true)
 			putBuf(buf)

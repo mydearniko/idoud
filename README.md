@@ -115,9 +115,11 @@ its existing `--verbose` meaning.
   `--request-timeout` and `--final-request-timeout` set fixed deadlines.
 - Standard-input and `-z` uploads keep complete retryable chunks in RAM only.
   In automatic mode they start with up to four parts plus one for lookahead.
-  The window grows with upload speed and storage confirmations, within the
-  route and memory limits. With 10 MiB parts, `-M 256MiB` allows up to 24
-  requests plus lookahead. Slow route probes can finish in the background.
+  As parts finish sending, the next ones can start while storage confirms
+  earlier writes. The CLI keeps those parts for retries and waits for all
+  confirmations before reporting success. Route and memory limits still
+  apply: with 10 MiB parts, `-M 256MiB` allows up to 24 requests plus
+  lookahead. Slow route probes can finish in the background.
   `-M`/`--stream-memory` sets an explicit cap.
 - Piped stdin is an automatic upload input, so `producer | idoud` needs no
   stdin flag or filename. When the name is automatic—or `-n`/`--name` is

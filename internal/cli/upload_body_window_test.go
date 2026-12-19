@@ -57,6 +57,46 @@ func TestUploadBodyWindowRecoversFromCongestion(t *testing.T) {
 	last.releaseRequest()
 }
 
+func TestUploadBodyWindowSpeedChanges(t *testing.T) {
+	u := &uploader{opts: options{parallel: 192}}
+	u.configureUploadBodies(&sourceFile{})
+	w := u.bodyWindow
+	// Full 10 MiB writes on a shared link, including a collapse with no
+	// HTTP failure and a recovery after the cooldown. Finish old leases too.
+	round := func(mbps int) {
+		t.Helper()
+		leases := make([]*uploadBodyLease, w.limit)
+		for i := range leases {
+			var err error
+			leases[i], err = u.acquireUploadBody(t.Context(), int64(i))
+			requireNoError(t, err, "acquire writer: %v")
+		}
+		elapsed := time.Duration(defaultChunkSize * 8 * int64(len(leases)) * 1000 / int64(mbps))
+		for _, l := range leases {
+			l.finishWrite(elapsed)
+		}
+	}
+	round(1)
+	if w.limit != 1 {
+		t.Fatal("1 Mbps must remain serial")
+	}
+	for range 6 {
+		round(1000)
+	}
+	if w.limit < 4 {
+		t.Fatalf("no ramp on fast link: %d", w.limit)
+	}
+	round(10)
+	if w.limit != 1 {
+		t.Fatalf("did not reset after collapse: %d", w.limit)
+	}
+	w.recoverAt = time.Time{}
+	round(100)
+	if w.limit != 2 {
+		t.Fatalf("did not recover at 100 Mbps: %d", w.limit)
+	}
+}
+
 func TestUploadBodyWindowSkipsCanceledWriter(t *testing.T) {
 	u := &uploader{opts: options{parallel: 4}}
 	u.configureUploadBodies(&sourceFile{})

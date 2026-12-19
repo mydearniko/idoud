@@ -13,6 +13,7 @@ type streamBufferPool struct {
 	chunkSize int
 	max       int
 	free      chan []byte
+	grew      chan struct{}
 
 	mu        sync.Mutex
 	target    int
@@ -36,6 +37,7 @@ func newStreamBufferPool(chunkSize, maxBuffers, targetBuffers int) *streamBuffer
 		chunkSize: chunkSize,
 		max:       maxBuffers,
 		free:      make(chan []byte, maxBuffers),
+		grew:      make(chan struct{}, 1),
 		target:    targetBuffers,
 	}
 }
@@ -54,6 +56,8 @@ func (p *streamBufferPool) acquire(ctx context.Context) ([]byte, error) {
 		p.mu.Unlock()
 
 		select {
+		case <-p.grew:
+			continue
 		case buf := <-p.free:
 			if cap(buf) < p.chunkSize {
 				buf = make([]byte, p.chunkSize)
@@ -103,6 +107,14 @@ func (p *streamBufferPool) setTarget(target int) {
 		target = p.max
 	}
 	p.mu.Lock()
+	// The single reader may already be asleep with every buffer in
+	// flight. A larger limit need not wait for a storage confirmation.
+	if target > p.target && p.allocated >= p.target {
+		select {
+		case p.grew <- struct{}{}:
+		default:
+		}
+	}
 	p.target = target
 	p.mu.Unlock()
 }
@@ -223,6 +235,29 @@ func (c *adaptiveStreamController) beginChunk() time.Time {
 	}
 	c.mu.Unlock()
 	return time.Now()
+}
+
+// A fast full body proves that the uplink can use more writers even when
+// the provider hasn't confirmed any parts yet. Never grow on a retry burst.
+func (c *adaptiveStreamController) writerWindowGrew() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	if now.Sub(c.lastDecrease) < 2*time.Second {
+		return
+	}
+	limit := c.u.streamRequestLimit(c.maxActive)
+	if limit <= c.activeTarget {
+		return
+	}
+	_, allocated := c.pool.stats()
+	allowed := c.u.streamBufferCountLimit(c.maxActive, int64(allocated)*c.chunkSize) - 1
+	next := min(limit, allowed, 2*c.activeTarget)
+	if next > c.activeTarget {
+		c.activeTarget = next
+		c.resetEpochLocked(now)
+		c.pool.setTarget(next + 1)
+	}
 }
 
 func (c *adaptiveStreamController) finishChunk(size int64, started time.Time, success bool) {

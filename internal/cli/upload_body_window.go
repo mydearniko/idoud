@@ -19,6 +19,12 @@ type uploadBodyWindow struct {
 	epoch     int
 	fast      int
 	recoverAt time.Time
+
+	// Only complete stream bodies retain a retry buffer while awaiting ACK.
+	// Ignore old leases after backoff, even if they finish writing later.
+	pending    int
+	ackBudget  int
+	resetEpoch int
 }
 
 func (u *uploader) configureUploadBodies(src *sourceFile) {
@@ -74,23 +80,39 @@ func (w *uploadBodyWindow) acquire(ctx context.Context, lease *uploadBodyLease) 
 // A fast full part proves capacity; a short final part (often scheduled
 // second) does not. Count only saturated samples from the current window so
 // one burst cannot repeatedly double it. Leave ample room for mobile jitter.
-func (w *uploadBodyWindow) release(epoch int, elapsed time.Duration) {
+func (w *uploadBodyWindow) release(lease *uploadBodyLease, elapsed time.Duration) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	// Aim for about 600 ms of bytes in flight. Leave room for queued
+	// confirmations instead of doubling again near the measured rate.
+	const target = 600 * time.Millisecond
+	previous := w.limit
 	if elapsed >= 12*time.Second && w.limit > 1 {
 		// A collapse in bandwidth also affects requests from before the
 		// last increase. Don't ignore a very slow write from that cohort.
 		w.backoffLocked(true)
-	} else if epoch == w.epoch && elapsed > 0 {
+	} else if lease.epoch == w.epoch && elapsed > 0 {
 		switch {
-		case elapsed >= 4*time.Second:
+		// A healthy serial upload can take minutes per part. Only start
+		// a cooldown when actually backing off, not after every slow part.
+		case elapsed >= 4*time.Second && w.limit > 1:
 			w.backoffLocked(false)
-		case elapsed <= 1500*time.Millisecond && w.saturated && w.limit < w.max && time.Now().After(w.recoverAt):
+		case elapsed < target || (w.limit == 1 && elapsed <= 1500*time.Millisecond):
+			if !w.saturated || w.limit >= w.max || time.Now().Before(w.recoverAt) {
+				break
+			}
 			w.fast++
 			if w.fast >= max(1, w.limit/4) {
-				w.limit = min(w.max, 2*w.limit)
-				w.epoch++
+				next := min(w.max, 2*w.limit)
+				if elapsed > target/2 {
+					next = min(next, max(2, int(target*time.Duration(w.limit)/elapsed)))
+				}
 				w.fast = 0
+				if next == w.limit {
+					break
+				}
+				w.limit = next
+				w.epoch++
 				w.saturated = false
 			}
 		default:
@@ -99,6 +121,31 @@ func (w *uploadBodyWindow) release(epoch int, elapsed time.Duration) {
 	}
 	w.active--
 	w.notifyLocked()
+	if lease.stream != nil && elapsed > 0 && lease.epoch >= w.resetEpoch && !time.Now().Before(w.recoverAt) {
+		lease.awaitingAck = true
+		w.pending++
+		// Leave a quarter-window of headroom before the reader runs dry.
+		// A serial writer may also be ahead of several storage responses.
+		if w.pending >= max(3*w.limit, w.ackBudget) {
+			w.ackBudget = w.pending + max(2, w.pending/4)
+			return true
+		}
+	}
+	return w.limit > previous
+}
+
+func (w *uploadBodyWindow) acknowledge(lease *uploadBodyLease) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if lease.awaitingAck && lease.epoch >= w.resetEpoch {
+		lease.awaitingAck = false
+		w.pending--
+		// Shrink only after the backlog has substantially drained. Small
+		// fluctuations must not repeatedly free and allocate large buffers.
+		if w.pending < w.ackBudget/2 {
+			w.ackBudget = w.ackBudget * 3 / 4
+		}
+	}
 }
 
 func (w *uploadBodyWindow) backoffLocked(timeout bool) {
@@ -114,6 +161,7 @@ func (w *uploadBodyWindow) backoffLocked(timeout bool) {
 	}
 	w.recoverAt = now.Add(2 * time.Second)
 	w.epoch++
+	w.resetEpoch, w.pending, w.ackBudget = w.epoch, 0, 0
 	w.fast = 0
 	w.saturated = false
 }
@@ -139,5 +187,9 @@ func (u *uploader) streamRequestLimit(maxActive int) int {
 	w := u.bodyWindow
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return min(maxActive, 4*w.limit)
+	bootstrap := 4 * w.limit
+	if w.limit > 2 {
+		bootstrap = 5 * w.limit
+	}
+	return min(maxActive, max(bootstrap, w.limit+w.ackBudget))
 }

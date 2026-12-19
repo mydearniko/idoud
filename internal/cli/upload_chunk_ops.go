@@ -249,14 +249,23 @@ func (u *uploader) doChunkAttempt(
 		return body, status, err
 	}
 
+	// Cancel the other attempt before joining. The caller can immediately
+	// reuse a stream buffer or close the source when this function returns.
+	var running sync.WaitGroup
+	defer running.Wait()
 	primaryCtx, cancelPrimary := context.WithCancel(ctx)
 	defer cancelPrimary()
 
 	results := make(chan chunkAttemptResult, 2)
-	go func() {
-		body, status, err := fn(primaryCtx, attempt)
-		results <- chunkAttemptResult{body: body, status: status, err: err}
-	}()
+	start := func(attemptCtx context.Context) {
+		running.Add(1)
+		go func() {
+			defer running.Done()
+			body, status, err := fn(attemptCtx, attempt)
+			results <- chunkAttemptResult{body: body, status: status, err: err}
+		}()
+	}
+	start(primaryCtx)
 
 	timer := time.NewTimer(hedgeDelay)
 	defer timer.Stop()
@@ -272,10 +281,7 @@ func (u *uploader) doChunkAttempt(
 
 	hedgeCtx, cancelHedge := context.WithCancel(ctx)
 	defer cancelHedge()
-	go func() {
-		body, status, err := fn(hedgeCtx, attempt)
-		results <- chunkAttemptResult{body: body, status: status, err: err}
-	}()
+	start(hedgeCtx)
 	u.debugHedge()
 	u.logf("chunk hedge idx=%d delay=%s", chunkIndex, hedgeDelay)
 
@@ -823,8 +829,10 @@ func (r *transferBodyProgressReader) Read(p []byte) (int, error) {
 type uploadBodyLease struct {
 	writeOnce      sync.Once
 	window         *uploadBodyWindow
+	stream         *adaptiveStreamController
 	epoch          int
 	writers        int
+	awaitingAck    bool // protected by window.mu
 	uploadBodyGate chan struct{}
 	connectionPool chan int
 	connectionLane int
@@ -839,8 +847,8 @@ func (l *uploadBodyLease) finishWrite(elapsed time.Duration) {
 		return
 	}
 	l.writeOnce.Do(func() {
-		if l.window != nil {
-			l.window.release(l.epoch, elapsed)
+		if l.window != nil && l.window.release(l, elapsed) && l.stream != nil {
+			l.stream.writerWindowGrew()
 		}
 		if l.uploadBodyGate != nil {
 			<-l.uploadBodyGate
@@ -862,6 +870,9 @@ func (l *uploadBodyLease) releaseRequest() {
 	// WroteRequest is not guaranteed after a dial or early transport failure,
 	// so the request defer remains the idempotent fallback release path.
 	l.releaseWritten()
+	if l.window != nil && l.stream != nil {
+		l.window.acknowledge(l)
+	}
 }
 
 func (u *uploader) acquireUploadBody(ctx context.Context, chunkIndex int64) (*uploadBodyLease, error) {
@@ -873,6 +884,7 @@ func (u *uploader) acquireUploadBody(ctx context.Context, chunkIndex int64) (*up
 		ctx = context.Background()
 	}
 	if u.bodyWindow != nil {
+		lease.stream = u.streamAdaptive
 		if err := u.bodyWindow.acquire(ctx, lease); err != nil {
 			return nil, err
 		}
