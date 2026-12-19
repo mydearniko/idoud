@@ -801,6 +801,9 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 			defer wg.Done()
 			for r := range jobs {
 				digest, err := d.downloadRangeWithRetry(ctx, out, plan, r, probes)
+				if err == nil && len(pendingRanges) > 1 && r.Size >= 1<<20 {
+					err = startDownloadWriteback(out, r.Offset, r.Size)
+				}
 				if err != nil {
 					select {
 					case errCh <- err:
