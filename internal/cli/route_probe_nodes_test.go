@@ -25,6 +25,68 @@ func newJoiningRouteProbeUploader() (*uploader, chan struct{}, chan struct{}) {
 	return u, releaseJoining, joiningDone
 }
 
+func TestUploadLateSuccessKeepsFailedOriginBlocked(t *testing.T) {
+	u, src := aliasPlan(t, []int{1, 0})
+	u.ensureRouteState()
+	data := []byte("one part")
+	src.readerAt = bytes.NewReader(data)
+	src.knownSize = true
+	src.size = int64(len(data))
+	u.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		// A parallel PUT failed after this request started.
+		u.routes.failure(r.URL.String(), http.StatusServiceUnavailable, nil)
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})}
+	_, _, err := u.uploadChunkOnce(t.Context(), src, 0, true, 0)
+	requireNoError(t, err, "complete earlier PUT")
+	next, err := u.selectUploadRoute(src, 0)
+	requireNoError(t, err, "choose surviving route")
+	if next.parsedURL.Host != "b1.example" {
+		t.Fatalf("next PUT uses %s, want healthy sibling", next.parsedURL.Host)
+	}
+}
+
+func TestQueuedUploadSkipsFailedAliases(t *testing.T) {
+	u, src := aliasPlan(t, []int{1, 0})
+	target, err := u.selectUploadRoute(src, 0)
+	requireNoError(t, err, "select initial route")
+	u.routeLimits.configure([]uploadRouteTarget{target})
+	base, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	var releases []func()
+	for range target.maxParallel {
+		release, err := u.routeLimits.acquireTarget(base, target)
+		requireNoError(t, err, "occupy node")
+		releases = append(releases, release)
+	}
+	var host string
+	u.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		host = r.URL.Host
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})}
+	ctx := &doneCallContext{Context: base, observed: make(chan int, 1)}
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := u.uploadPUTWithTimeout(ctx, time.Second, src, bytes.NewReader([]byte("data")), 4, "bytes 0-3/*", 0, false, true, 0)
+		done <- err
+	}()
+	select {
+	case <-ctx.observed:
+	case <-base.Done():
+		t.Fatal("PUT did not queue")
+	}
+	for _, alias := range src.uploadAliasTargets[1][:2] {
+		u.routes.failure(alias.rawURL, http.StatusServiceUnavailable, nil)
+	}
+	for _, release := range releases {
+		release()
+	}
+	requireNoError(t, <-done, "dispatch queued PUT")
+	if host != "b2.example" {
+		t.Fatalf("queued PUT used %s, want b2.example", host)
+	}
+}
+
 func TestSinglePartFileStartsWithScheduledPUTAndRetriesOnSibling(t *testing.T) {
 	u, src := aliasPlan(t, []int{1, 0})
 	data := []byte("one part")

@@ -533,6 +533,7 @@ func (u *uploader) uploadPUTWithTimeout(
 		})
 	}
 	var releaseRoute func()
+	var before routeCircuitState
 	for {
 		if err := u.waitUploadCooldown(ctx, target); err != nil {
 			return "", 0, &requestError{cause: err, route: target.rawURL, fallback: target.fallback, master: target.master}
@@ -561,6 +562,20 @@ func (u *uploader) uploadPUTWithTimeout(
 			uploadBodyLease.releaseRequest()
 			releaseRoute()
 			uploadBodyLease = nil
+			continue
+		}
+		// Other PUTs can trip the circuit while we wait for either permit.
+		// The master is the last resort even when its own circuit is open.
+		before = u.routes.snapshot(routeOriginKey(target.rawURL))
+		if !target.master && before.blockedUntil.After(time.Now()) {
+			uploadBodyLease.releaseRequest()
+			releaseRoute()
+			uploadBodyLease = nil
+			target, err = u.selectUploadRoute(src, chunkIndex)
+			if err != nil {
+				return "", 0, &requestError{cause: err}
+			}
+			u.routeLimits.configure([]uploadRouteTarget{target})
 			continue
 		}
 		break
@@ -732,8 +747,8 @@ func (u *uploader) uploadPUTWithTimeout(
 				u.ui.recordRequestDuration(confirmation)
 			}
 		}
-		if u.routes != nil {
-			u.routes.success(target.rawURL)
+		if before != (routeCircuitState{}) {
+			u.routes.probeSuccess(target.rawURL, before)
 		}
 		// Most non-final chunk responses are empty; skip body allocation on that
 		// hot path while preserving connection reuse.

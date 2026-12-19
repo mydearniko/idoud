@@ -233,9 +233,9 @@ func TestQueuedCooldownDoesNotConsumeRequestTimeoutOrHoldPermits(t *testing.T) {
 	cooldownDeadline := u.cooldowns.observe(route, 150*time.Millisecond, "shared", "bucket-a", time.Now())
 	releaseInitialGate()
 
-	// Body acquisition is call 2; after the uploader notices the new cooldown,
-	// it releases both permits and its cooldown wait makes call 3.
-	for call := 0; call < 3; {
+	// The node, origin and body gates each consult Done. The fourth call
+	// starts the cooldown wait, after all three permits have been returned.
+	for call := 0; call < 4; {
 		select {
 		case call = <-ctx.observed:
 		case <-time.After(time.Second):
@@ -246,7 +246,7 @@ func TestQueuedCooldownDoesNotConsumeRequestTimeoutOrHoldPermits(t *testing.T) {
 		t.Fatalf("body permits held during cooldown=%d, want 0", got)
 	}
 	permitCtx, permitCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	releaseProbe, err := limits.acquire(permitCtx, route.rawURL)
+	releaseProbe, err := limits.acquireTarget(permitCtx, route)
 	permitCancel()
 	requireNoError(t, err, "route permit remained held during cooldown: %v")
 

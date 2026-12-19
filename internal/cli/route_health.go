@@ -93,19 +93,6 @@ func (s *routeCircuitSet) available(raw string, now time.Time) bool {
 	return !ok || !state.blockedUntil.After(now)
 }
 
-func (s *routeCircuitSet) success(raw string) {
-	if s == nil {
-		return
-	}
-	key := routeOriginKey(raw)
-	if key == "" {
-		return
-	}
-	s.mu.Lock()
-	delete(s.states, key)
-	s.mu.Unlock()
-}
-
 func routeFailure(status int, err error) bool {
 	if err != nil {
 		var statusErr *requestError
@@ -197,12 +184,15 @@ func (s *routeCircuitSet) probing(raw string, until time.Time) routeCircuitState
 }
 
 func (s *routeCircuitSet) snapshot(origin string) routeCircuitState {
+	if s == nil {
+		return routeCircuitState{}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.states[origin]
 }
 
-// A health response must not clear a circuit changed by a newer request.
+// A probe or range response must not clear a newer failure.
 func (s *routeCircuitSet) probeSuccess(raw string, pending routeCircuitState) bool {
 	if s == nil {
 		return false

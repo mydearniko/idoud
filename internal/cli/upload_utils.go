@@ -408,6 +408,7 @@ func (u *uploader) warmConnections(ctx context.Context, src *sourceFile, count i
 			if err != nil {
 				return
 			}
+			before := u.routes.snapshot(routeOriginKey(routeURL))
 			resp, err := client.Do(req)
 			if err != nil {
 				if u.routes != nil {
@@ -419,7 +420,7 @@ func (u *uploader) warmConnections(ctx context.Context, src *sourceFile, count i
 			_ = resp.Body.Close()
 			if u.routes != nil {
 				if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-					u.routes.success(routeURL)
+					u.routes.probeSuccess(routeURL, before)
 				} else {
 					u.routes.failure(routeURL, http.StatusServiceUnavailable, &requestError{status: resp.StatusCode})
 				}
