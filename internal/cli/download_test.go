@@ -127,7 +127,7 @@ func TestDownloadCheckpointPreservesVerifiedRangesAcrossInterruptions(t *testing
 			checkpoint.add(plan.Ranges[i], downloadTestRangeDigest(data[i:i+1]))
 			requireNoError(t, checkpoint.save(path+".json"), "persist range")
 			got := loadDownloadResumeState(path + ".json")
-			requireNoError(t, verifyDownloadCheckpoint(path, plan, &got), "verify interrupted download")
+			requireNoError(t, verifyDownloadCheckpoint(t.Context(), path, plan, &got), "verify interrupted download")
 			if got.Version != 1 || got.FileID != plan.FileID || got.Size != plan.Size || got.ETag != plan.ETag ||
 				len(got.Completed) != len(state.Completed)+1 || !got.Completed[downloadRangeKey(plan.Ranges[i])] {
 				t.Fatalf("bad checkpoint after range %d: %+v", i, got)
@@ -137,7 +137,12 @@ func TestDownloadCheckpointPreservesVerifiedRangesAcrossInterruptions(t *testing
 	}
 	data[3] ^= 1
 	requireNoError(t, os.WriteFile(path, data, 0o600), "damage one byte")
-	requireNoError(t, verifyDownloadCheckpoint(path, plan, &state), "check damaged part")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := verifyDownloadCheckpoint(ctx, path, plan, &state); err != context.Canceled || len(state.Completed) != len(data) {
+		t.Fatalf("canceled verification changed progress or returned wrong error: %v", err)
+	}
+	requireNoError(t, verifyDownloadCheckpoint(t.Context(), path, plan, &state), "check damaged part")
 	if len(state.Completed) != len(data)-1 || state.Completed[downloadRangeKey(plan.Ranges[3])] {
 		t.Fatal("expected only the damaged byte to require refetch")
 	}

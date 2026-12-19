@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -539,7 +540,10 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 	// written before digests existed, and ranges whose bytes changed after
 	// the checkpoint was written, are treated as unfinished and refetched.
 	if canResume {
-		if err := verifyDownloadCheckpoint(partPath, plan, &state); err != nil {
+		if err := verifyDownloadCheckpoint(ctx, partPath, plan, &state); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			canResume = false
 		}
 	}
@@ -713,7 +717,7 @@ func downloadRangeKey(r protocol.DownloadRange) string {
 // treated exactly like a mismatch: the range is refetched. An error opening
 // the part file is returned so the caller can abandon resume entirely; a
 // read error inside one range counts as a mismatch and refetches that range.
-func verifyDownloadCheckpoint(partPath string, plan protocol.DownloadPlan, state *downloadResumeState) error {
+func verifyDownloadCheckpoint(ctx context.Context, partPath string, plan protocol.DownloadPlan, state *downloadResumeState) error {
 	if state == nil || len(state.Completed) == 0 {
 		return nil
 	}
@@ -722,16 +726,39 @@ func verifyDownloadCheckpoint(partPath string, plan protocol.DownloadPlan, state
 		return err
 	}
 	defer file.Close()
-	buf := make([]byte, 128<<10)
-	for _, r := range plan.Ranges {
-		key := downloadRangeKey(r)
-		if !state.Completed[key] {
-			continue
-		}
-		if !downloadRangeDigestMatches(file, r, state.Digests[key], buf) {
-			delete(state.Completed, key)
-			delete(state.Digests, key)
-		}
+	// Limit concurrent reads and keep scratch space within 512 KiB.
+	workers := min(4, runtime.GOMAXPROCS(0), len(state.Completed), len(plan.Ranges))
+	var next atomic.Int64
+	var mu sync.Mutex
+	var invalid []string
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			buf := make([]byte, 128<<10)
+			for ctx.Err() == nil {
+				i := next.Add(1) - 1
+				if i >= int64(len(plan.Ranges)) {
+					return
+				}
+				r := plan.Ranges[i]
+				key := downloadRangeKey(r)
+				if state.Completed[key] && !downloadRangeDigestMatches(file, r, state.Digests[key], buf) {
+					mu.Lock()
+					invalid = append(invalid, key)
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for _, key := range invalid {
+		delete(state.Completed, key)
+		delete(state.Digests, key)
 	}
 	return nil
 }
@@ -744,7 +771,7 @@ func downloadRangeDigestMatches(file *os.File, r protocol.DownloadRange, want st
 		return false
 	}
 	hasher := sha256.New()
-	if _, err := io.CopyBuffer(hasher, io.NewSectionReader(file, r.Offset, r.Size), buf); err != nil {
+	if n, err := io.CopyBuffer(hasher, io.NewSectionReader(file, r.Offset, r.Size), buf); err != nil || n != r.Size {
 		return false
 	}
 	return strings.EqualFold(hex.EncodeToString(hasher.Sum(nil)), want)
