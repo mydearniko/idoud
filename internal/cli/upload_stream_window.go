@@ -48,7 +48,10 @@ func (p *streamBufferPool) acquire(ctx context.Context) ([]byte, error) {
 	}
 	for {
 		p.mu.Lock()
-		if p.allocated < p.target {
+		// Reuse returned bodies while the producer fits the initial
+		// single-writer window. Once it outpaces that window, grow ahead
+		// of demand so allocations don't stall a burst of parallel PUTs.
+		if p.allocated < p.target && (p.allocated > 4 || len(p.free) == 0) {
 			p.allocated++
 			p.mu.Unlock()
 			return make([]byte, p.chunkSize), nil

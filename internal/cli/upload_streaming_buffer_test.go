@@ -44,6 +44,28 @@ func TestStreamBufferPoolAllocatesLazilyAndShrinks(t *testing.T) {
 	}
 }
 
+func TestStreamBufferPoolSlowProducerReusesReleasedBodies(t *testing.T) {
+	pool := newStreamBufferPool(1024, 16, 8)
+	// Hold the pending part until the next read proves it isn't final.
+	pending, err := pool.acquire(t.Context())
+	requireNoError(t, err, "pending part")
+	for i := range 16 {
+		pending[0] = byte(i + 1)
+		next, err := pool.acquire(t.Context())
+		requireNoError(t, err, "next part")
+		next[0] = 0
+		if pending[0] != byte(i+1) {
+			t.Fatal("read overwrote the pending part")
+		}
+		pool.release(pending)
+		pending = next
+	}
+	pool.release(pending)
+	if _, allocated := pool.stats(); allocated != 2 {
+		t.Fatalf("slow producer retained %d buffers for two live parts", allocated)
+	}
+}
+
 func TestAdaptiveStreamControllerRampsAndBacksOff(t *testing.T) {
 	u := &uploader{opts: options{
 		parallel:     384,
