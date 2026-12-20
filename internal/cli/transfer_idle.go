@@ -18,8 +18,10 @@ func transferRequestContext(parent context.Context, timeout, progressBudget time
 	return ctx, func() {
 		// A transport may still have a body read pending after Do returns.
 		idle.mu.Lock()
-		idle.timer.Stop()
-		idle.timer = nil
+		if idle.timer != nil {
+			idle.timer.Stop()
+			idle.timer = nil
+		}
 		idle.mu.Unlock()
 		cancel()
 	}, idle

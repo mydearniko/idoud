@@ -97,6 +97,31 @@ func TestDownloadProgressDeadlines(t *testing.T) {
 	}
 }
 
+func TestDownloadStalledErrorBody(t *testing.T) {
+	for _, major := range []int{1, 2} {
+		t.Run(fmt.Sprintf("HTTP%d", major), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				d := downloader{opts: options{requestTimeout: defaultChunkTimeout}}
+				d.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					body := &pacedDownload{ctx: r.Context(), data: []byte("error"), stallAt: 5}
+					return &http.Response{ProtoMajor: major, StatusCode: 503, ContentLength: 5,
+						Header: http.Header{"Retry-After": {"1"}}, Body: io.NopCloser(body)}, nil
+				})}
+				start := time.Now()
+				mirror := protocol.DownloadMirror{URL: "https://node.example/object"}
+				_, err := d.downloadRangeOnce(t.Context(), nil, mirror, protocol.DownloadRange{Size: 1}, 1, "", 0)
+				var status *downloadStatusError
+				if !errors.As(err, &status) || status.status != 503 || time.Since(start) >= time.Second {
+					t.Fatalf("stalled body delayed or masked status: %v after %v", err, time.Since(start))
+				}
+				if err := d.waitDownloadRetry(t.Context()); err != nil || time.Since(start) != time.Second {
+					t.Fatalf("expected Retry-After from headers, got %v after %v", err, time.Since(start))
+				}
+			})
+		})
+	}
+}
+
 func TestDownloadTrickle(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const size = 10 << 20

@@ -1611,9 +1611,13 @@ func (d *downloader) downloadRangeOnce(ctx context.Context, out io.WriterAt, mir
 		}()
 	}
 	if resp.StatusCode != http.StatusPartialContent {
-		// Drain a bounded prefix so the connection can be reused and count it
-		// for the receipt; the bytes are server-controlled and never printed.
-		received, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		// Only HTTP/1 needs a drain to reuse a connection. A stalled error
+		// body must not hold up the next mirror for the range timeout.
+		if resp.ProtoMajor == 1 && !resp.Close && resp.ContentLength != 0 && resp.ContentLength <= 4096 {
+			deadline := time.AfterFunc(50*time.Millisecond, cancel)
+			received, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			deadline.Stop()
+		}
 		return "", &downloadStatusError{status: resp.StatusCode, prefix: "mirror returned"}
 	}
 	if resp.ContentLength >= 0 && resp.ContentLength != r.Size {
