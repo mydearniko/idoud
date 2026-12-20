@@ -2,7 +2,6 @@ package cli
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -227,31 +226,14 @@ func (m *downloadRouteMonitor) unsubscribe(w *slotWaiter) {
 	m.forwardLocked(w.offer)
 }
 
-func (m *downloadRouteMonitor) load(origin string) downloadRouteLoad {
-	if m == nil {
-		return downloadRouteLoad{}
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if state := m.loads[origin]; state != nil {
-		return *state
-	}
-	return downloadRouteLoad{}
-}
-
-func (m *downloadRouteMonitor) canStart(origin string, maxParallel int) bool {
-	if m == nil {
+func (s *downloadRouteLoad) canStart(limit int) bool {
+	if s == nil {
 		return true
 	}
-	state := m.load(origin)
-	limit := maxParallel
-	if state.cap > 0 && (limit < 1 || state.cap < limit) {
-		limit = state.cap
+	if s.cap > 0 && (limit < 1 || s.cap < limit) {
+		limit = s.cap
 	}
-	if limit < 1 {
-		return true
-	}
-	return state.inFlight < limit
+	return limit < 1 || s.inFlight < limit
 }
 
 // setOriginCap records an origin's advertised parallel limit before workers
@@ -284,16 +266,16 @@ func (m *downloadRouteMonitor) tryBegin(origin string, maxParallel int) bool {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.tryBeginLocked(origin, maxParallel)
+}
+
+func (m *downloadRouteMonitor) tryBeginLocked(origin string, maxParallel int) bool {
 	state := m.loads[origin]
 	if state == nil {
 		state = &downloadRouteLoad{}
 		m.loads[origin] = state
 	}
-	limit := maxParallel
-	if state.cap > 0 && (limit < 1 || state.cap < limit) {
-		limit = state.cap
-	}
-	if limit > 0 && state.inFlight >= limit {
+	if !state.canStart(maxParallel) {
 		return false
 	}
 	if maxParallel > 0 && (state.cap < 1 || maxParallel < state.cap) {
@@ -373,16 +355,16 @@ func (m *downloadRouteMonitor) record(origin string, bytes int64, elapsed time.D
 	m.mu.Unlock()
 }
 
-// score combines observed throughput with current load. An unmeasured route
-// gets a neutral estimate so it can be tried, but a route with a proven slow
-// history loses to a faster peer until its own estimate improves.
-func (m *downloadRouteMonitor) score(origin string, maxParallel int) float64 {
-	state := m.load(origin)
-	speed := state.bytesPerSec
-	if speed <= 0 {
-		speed = float64(64 << 10)
+func (s *downloadRouteLoad) score() float64 {
+	const unmeasured = 64 << 10
+	if s == nil {
+		return unmeasured
 	}
-	return speed / (1 + float64(state.inFlight))
+	speed := s.bytesPerSec
+	if speed <= 0 {
+		speed = unmeasured
+	}
+	return speed / (1 + float64(s.inFlight))
 }
 
 type downloadRef struct {
@@ -1255,7 +1237,7 @@ func (d *downloader) downloadRangeWithRetry(ctx context.Context, out io.WriterAt
 			// Sample pending probes before route eligibility. A completed probe
 			// publishes its circuit result before closing its channel.
 			pending := pendingDownloadMirrorProbe(plan, mirrorIndexes, tried, probes)
-			candidates := d.downloadCandidatesForAttempt(ctx, plan, r, mirrorIndexes, tried)
+			candidates := d.downloadCandidatesForAttempt(ctx, plan, mirrorIndexes, tried)
 			if pending && (len(candidates) == 0 || !d.routes.available(plan.Mirrors[candidates[0]].URL, time.Now()) ||
 				downloadMirrorTierOf(plan.Mirrors[candidates[0]], candidates[0], plan).kind == downloadTierMaster) {
 				// A startup grace timeout is not evidence that the nodes are
@@ -1264,18 +1246,7 @@ func (d *downloader) downloadRangeWithRetry(ctx context.Context, out io.WriterAt
 			} else {
 				pending = false
 			}
-			next := -1
-			for _, idx := range candidates {
-				candidate := plan.Mirrors[idx]
-				// Reserve the origin's advertised parallel slot atomically. A
-				// saturated origin is skipped so a free same-tier peer can
-				// serve instead; no candidate is marked tried unless admitted.
-				if !d.downloadRoutes.tryBegin(routeOriginKey(candidate.URL), candidate.MaxParallel) {
-					continue
-				}
-				next = idx
-				break
-			}
+			next := d.reserveDownloadMirror(plan, r, candidates)
 			// Reselection can prefer a different peer. Don't strand workers
 			// that can only use the released origin.
 			if offer != "" {
@@ -2119,21 +2090,13 @@ func appendEligibleDownloadMirrors(dst []int, plan protocol.DownloadPlan, r prot
 // still preferred over a lower-priority tier: capacity pressure within the
 // tier is handled by admission fallback, not by bypassing the server's
 // failover order.
-// Speed/load feedback only reorders mirrors within the selected tier. Stdout
-// workers additionally keep the range's planned physical lane first so a
-// healthy secondary lane is used as soon as it is verified instead of
-// inheriting the first lane's measured throughput.
-func (d *downloader) downloadCandidatesForAttempt(ctx context.Context, plan protocol.DownloadPlan, r protocol.DownloadRange, indexes []int, tried map[int]struct{}) []int {
+func (d *downloader) downloadCandidatesForAttempt(ctx context.Context, plan protocol.DownloadPlan, indexes []int, tried map[int]struct{}) []int {
 	if len(indexes) == 0 {
 		return nil
 	}
 	now := time.Now()
-	primaryNode := ""
-	if d.opts.downloadStdout {
-		primaryNode = downloadRangePrimaryPhysicalNode(plan, r)
-	}
 	// Walk tiers in order; indexes are already sorted by tier.
-	flush := func(tier []int, tierRank downloadMirrorTier) []int {
+	flush := func(tier []int) []int {
 		healthy := make([]int, 0, len(tier))
 		for _, idx := range tier {
 			if _, done := tried[idx]; done {
@@ -2143,38 +2106,7 @@ func (d *downloader) downloadCandidatesForAttempt(ctx context.Context, plan prot
 				healthy = append(healthy, idx)
 			}
 		}
-		if len(healthy) == 0 {
-			return nil
-		}
-		// Prefer mirrors with a free slot; if every mirror in the tier is
-		// saturated, keep them all so the worker can wait for a release.
-		ready := make([]int, 0, len(healthy))
-		busy := make([]int, 0, len(healthy))
-		for _, idx := range healthy {
-			mirror := plan.Mirrors[idx]
-			if d.downloadRoutes != nil && !d.downloadRoutes.canStart(routeOriginKey(mirror.URL), mirror.MaxParallel) {
-				busy = append(busy, idx)
-			} else {
-				ready = append(ready, idx)
-			}
-		}
-		if primaryNode != "" {
-			ready = d.orderStdoutCandidates(plan, ready, primaryNode)
-			busy = d.orderStdoutCandidates(plan, busy, primaryNode)
-		} else {
-			// An earlier probe can already have a throughput sample. Give
-			// an idle, unmeasured primary its first range before comparing
-			// speeds, but never jump the queue on a busy or unhealthy route.
-			if len(ready) > 1 && ready[0] == r.PrimaryMirror && tierRank.kind == downloadTierNode {
-				load := d.downloadRoutes.load(routeOriginKey(plan.Mirrors[ready[0]].URL))
-				if load.updates == 0 && load.inFlight == 0 {
-					return append(ready, busy...)
-				}
-			}
-			ready = d.orderDownloadCandidates(plan, ready)
-			busy = d.orderDownloadCandidates(plan, busy)
-		}
-		return append(ready, busy...)
+		return healthy
 	}
 	for first := 0; first < len(indexes); {
 		idx := indexes[first]
@@ -2187,7 +2119,7 @@ func (d *downloader) downloadCandidatesForAttempt(ctx context.Context, plan prot
 			}
 			end++
 		}
-		if candidates := flush(indexes[first:end], tierRank); len(candidates) > 0 {
+		if candidates := flush(indexes[first:end]); len(candidates) > 0 {
 			return candidates
 		}
 		first = end
@@ -2205,26 +2137,74 @@ func (d *downloader) downloadCandidatesForAttempt(ctx context.Context, plan prot
 	return nil
 }
 
-func (d *downloader) orderDownloadCandidates(plan protocol.DownloadPlan, indexes []int) []int {
-	if len(indexes) < 2 || d.downloadRoutes == nil {
-		return indexes
+// Pick and reserve a free slot under one lock. A score from before a peer's
+// admission can be stale by the time we reserve it. Ties keep tier order.
+func (d *downloader) reserveDownloadMirror(plan protocol.DownloadPlan, r protocol.DownloadRange, candidates []int) int {
+	m := d.downloadRoutes
+	if len(candidates) == 0 {
+		return -1
 	}
-	// Rank each candidate on a single sample. Other workers can update
-	// throughput or release a slot while this sort is running.
-	type candidate struct {
-		index int
-		score float64
-	}
-	ranked := make([]candidate, len(indexes))
-	for i, idx := range indexes {
+	if len(candidates) == 1 {
+		idx := candidates[0]
 		mirror := plan.Mirrors[idx]
-		ranked[i] = candidate{idx, d.downloadRoutes.score(routeOriginKey(mirror.URL), mirror.MaxParallel)}
+		if m.tryBegin(routeOriginKey(mirror.URL), mirror.MaxParallel) {
+			return idx
+		}
+		return -1
 	}
-	slices.SortStableFunc(ranked, func(a, b candidate) int { return cmp.Compare(b.score, a.score) })
-	for i, c := range ranked {
-		indexes[i] = c.index
+	// Keep URL parsing outside the critical section. Stdout favors the
+	// planned physical lane among the free addresses in this tier.
+	primaryNode := ""
+	if d.opts.downloadStdout {
+		primaryNode = downloadRangePrimaryPhysicalNode(plan, r)
 	}
-	return indexes
+	// An idle, unmeasured primary gets one sample before speed ranking.
+	first := candidates[0]
+	samplePrimary := primaryNode == "" && first == r.PrimaryMirror &&
+		downloadMirrorTierOf(plan.Mirrors[first], first, plan).kind == downloadTierNode
+	type route struct {
+		origin    string
+		preferred bool
+	}
+	var local [16]route
+	routes := local[:0]
+	if len(candidates) > len(local) {
+		routes = make([]route, 0, len(candidates))
+	}
+	for _, idx := range candidates {
+		mirror := plan.Mirrors[idx]
+		preferred := primaryNode != "" && uploadPhysicalNodeKey(uploadRouteTarget{rawURL: mirror.URL, nodeID: mirror.NodeID}) == primaryNode
+		routes = append(routes, route{routeOriginKey(mirror.URL), preferred})
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	best := -1
+	var bestScore float64
+	for i, candidate := range routes {
+		idx := candidates[i]
+		mirror := plan.Mirrors[idx]
+		state := m.loads[candidate.origin]
+		if !state.canStart(mirror.MaxParallel) {
+			continue
+		}
+		if i == 0 && samplePrimary && (state == nil || state.updates == 0 && state.inFlight == 0) {
+			best = i
+			break
+		}
+		score := state.score()
+		if best < 0 || (candidate.preferred && !routes[best].preferred) ||
+			(candidate.preferred == routes[best].preferred && score > bestScore) {
+			best, bestScore = i, score
+		}
+	}
+	if best < 0 {
+		return -1
+	}
+	idx := candidates[best]
+	if !m.tryBeginLocked(routes[best].origin, plan.Mirrors[idx].MaxParallel) {
+		return -1
+	}
+	return idx
 }
 
 // downloadRangePrimaryPhysicalNode returns the physical lane the server
@@ -2236,29 +2216,6 @@ func downloadRangePrimaryPhysicalNode(plan protocol.DownloadPlan, r protocol.Dow
 	}
 	mirror := plan.Mirrors[r.PrimaryMirror]
 	return uploadPhysicalNodeKey(uploadRouteTarget{rawURL: mirror.URL, nodeID: mirror.NodeID})
-}
-
-// orderStdoutCandidates keeps mirrors on the range's planned physical node
-// ahead of other same-tier lanes. Throughput feedback still orders candidates
-// inside each group, and a busy primary drops into the busy list so a free
-// peer can serve instead.
-func (d *downloader) orderStdoutCandidates(plan protocol.DownloadPlan, indexes []int, primaryNode string) []int {
-	if len(indexes) < 2 {
-		return indexes
-	}
-	primary := make([]int, 0, len(indexes))
-	other := indexes[:0]
-	for _, idx := range indexes {
-		mirror := plan.Mirrors[idx]
-		if uploadPhysicalNodeKey(uploadRouteTarget{rawURL: mirror.URL, nodeID: mirror.NodeID}) == primaryNode {
-			primary = append(primary, idx)
-			continue
-		}
-		other = append(other, idx)
-	}
-	primary = d.orderDownloadCandidates(plan, primary)
-	other = d.orderDownloadCandidates(plan, other)
-	return append(primary, other...)
 }
 
 func parseDownloadRef(raw string, defaultBase *url.URL) (downloadRef, error) {

@@ -847,14 +847,61 @@ func TestDownloadRankingPreservesTiesAndRetryEligibility(t *testing.T) {
 		d.downloadRoutes.record(routeOriginKey(plan.Mirrors[i].URL), speed, time.Second, true)
 	}
 	indexes := eligibleDownloadMirrors(plan, r)
-	got := d.downloadCandidatesForAttempt(t.Context(), plan, r, indexes, nil)
-	if fmt.Sprint(got) != "[3 2 1 0]" {
-		t.Fatalf("got %v, want fastest first and planned primary before equally fast peer", got)
+	tried := make(map[int]struct{})
+	for _, want := range []int{3, 2, 1, 0} {
+		candidates := d.downloadCandidatesForAttempt(t.Context(), plan, indexes, tried)
+		got := d.reserveDownloadMirror(plan, r, candidates)
+		if got != want {
+			t.Fatalf("after %v reserved %d, want %d", tried, got, want)
+		}
+		d.downloadRoutes.end(routeOriginKey(plan.Mirrors[got].URL))
+		tried[got] = struct{}{}
 	}
-	tried := map[int]struct{}{3: {}}
-	got = d.downloadCandidatesForAttempt(t.Context(), plan, r, indexes, tried)
-	if fmt.Sprint(got) != "[2 1 0]" || fmt.Sprint(indexes) != "[2 0 1 3]" {
-		t.Fatalf("retry order %v, original eligible mirrors %v", got, indexes)
+	if fmt.Sprint(indexes) != "[2 0 1 3]" {
+		t.Fatalf("mutated eligible mirrors: %v", indexes)
+	}
+}
+
+func TestDownloadConcurrentReservationsShareOriginLimit(t *testing.T) {
+	plan := protocol.DownloadPlan{Mirrors: []protocol.DownloadMirror{
+		{URL: "https://a.example/one", MaxParallel: 2, NodeID: "a"},
+		{URL: "https://a.example/two", MaxParallel: 8, NodeID: "a"},
+		{URL: "https://b.example/three", MaxParallel: 3, NodeID: "b"},
+	}}
+	d := new(downloader)
+	d.ensureRouteState()
+	for _, mirror := range plan.Mirrors {
+		d.downloadRoutes.setOriginCap(routeOriginKey(mirror.URL), mirror.MaxParallel)
+	}
+	// Hold all admitted slots until every worker has selected a route.
+	const workers = 32
+	start := make(chan struct{})
+	chosen := make(chan int, workers)
+	for range workers {
+		go func() {
+			<-start
+			chosen <- d.reserveDownloadMirror(plan, protocol.DownloadRange{}, []int{0, 1, 2})
+		}()
+	}
+	close(start)
+	var a, b int
+	for range workers {
+		switch idx := <-chosen; idx {
+		case 0, 1:
+			a++
+		case 2:
+			b++
+		case -1:
+		default:
+			t.Fatalf("unexpected mirror %d", idx)
+		}
+	}
+	if a != 2 || b != 3 {
+		t.Fatalf("admitted %d requests to A and %d to B, want 2 and 3", a, b)
+	}
+	d.downloadRoutes.end("https://a.example")
+	if got := d.reserveDownloadMirror(plan, protocol.DownloadRange{}, []int{1, 2}); got != 1 {
+		t.Fatalf("reserved %d after A released one slot, want its authorized alias", got)
 	}
 }
 
