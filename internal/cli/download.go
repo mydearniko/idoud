@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -839,15 +840,19 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 	if state.Completed == nil {
 		state.Completed = make(map[string]bool)
 	}
-	pendingRanges := make([]protocol.DownloadRange, 0, len(plan.Ranges))
-	completedBytes := int64(0)
-	completedRanges := int64(0)
-	for _, r := range plan.Ranges {
-		if !state.Completed[downloadRangeKey(r)] {
-			pendingRanges = append(pendingRanges, r)
-		} else {
-			completedBytes += r.Size
-			completedRanges++
+	// Workers and probes only read the plan. Filter into a separate slice
+	// only when a checkpoint has ranges to skip.
+	pendingRanges := plan.Ranges
+	var completedBytes, completedRanges int64
+	if len(state.Completed) != 0 {
+		pendingRanges = make([]protocol.DownloadRange, 0, len(plan.Ranges))
+		for _, r := range plan.Ranges {
+			if state.Completed[downloadRangeKey(r)] {
+				completedBytes += r.Size
+				completedRanges++
+			} else {
+				pendingRanges = append(pendingRanges, r)
+			}
 		}
 	}
 	// Report the workers this attempt will actually start. On resume the
@@ -972,7 +977,10 @@ sendJobs:
 }
 
 func downloadRangeKey(r protocol.DownloadRange) string {
-	return fmt.Sprintf("%d-%d", r.Offset, r.End)
+	var key [41]byte // Two signed decimal int64 values and a separator.
+	b := strconv.AppendInt(key[:0], r.Offset, 10)
+	b = append(b, '-')
+	return string(strconv.AppendInt(b, r.End, 10))
 }
 
 // Old checkpoints without digests and mismatching local bytes are refetched.
@@ -2125,12 +2133,7 @@ func (d *downloader) downloadCandidatesForAttempt(ctx context.Context, plan prot
 		primaryNode = downloadRangePrimaryPhysicalNode(plan, r)
 	}
 	// Walk tiers in order; indexes are already sorted by tier.
-	var tier []int
-	var tierRank downloadMirrorTier
-	flush := func() []int {
-		if len(tier) == 0 {
-			return nil
-		}
+	flush := func(tier []int, tierRank downloadMirrorTier) []int {
 		healthy := make([]int, 0, len(tier))
 		for _, idx := range tier {
 			if _, done := tried[idx]; done {
@@ -2173,25 +2176,21 @@ func (d *downloader) downloadCandidatesForAttempt(ctx context.Context, plan prot
 		}
 		return append(ready, busy...)
 	}
-	for _, idx := range indexes {
-		rank := downloadMirrorTierOf(plan.Mirrors[idx], idx, plan)
-		if tier == nil {
-			tier = []int{idx}
-			tierRank = rank
-			continue
+	for first := 0; first < len(indexes); {
+		idx := indexes[first]
+		tierRank := downloadMirrorTierOf(plan.Mirrors[idx], idx, plan)
+		end := first + 1
+		for end < len(indexes) {
+			idx = indexes[end]
+			if downloadMirrorTierOf(plan.Mirrors[idx], idx, plan) != tierRank {
+				break
+			}
+			end++
 		}
-		if downloadMirrorTierRank(rank, tierRank) == 0 {
-			tier = append(tier, idx)
-			continue
-		}
-		if candidates := flush(); len(candidates) > 0 {
+		if candidates := flush(indexes[first:end], tierRank); len(candidates) > 0 {
 			return candidates
 		}
-		tier = []int{idx}
-		tierRank = rank
-	}
-	if candidates := flush(); len(candidates) > 0 {
-		return candidates
+		first = end
 	}
 	// Every eligible route is in cooldown: permit one recovery attempt on the
 	// preferred mirror, matching the original single-origin behavior.
@@ -2210,14 +2209,22 @@ func (d *downloader) orderDownloadCandidates(plan protocol.DownloadPlan, indexes
 	if len(indexes) < 2 || d.downloadRoutes == nil {
 		return indexes
 	}
-	ranked := append([]int(nil), indexes...)
-	sort.SliceStable(ranked, func(i, j int) bool {
-		a := plan.Mirrors[ranked[i]]
-		b := plan.Mirrors[ranked[j]]
-		return d.downloadRoutes.score(routeOriginKey(a.URL), a.MaxParallel) >
-			d.downloadRoutes.score(routeOriginKey(b.URL), b.MaxParallel)
-	})
-	return ranked
+	// Rank each candidate on a single sample. Other workers can update
+	// throughput or release a slot while this sort is running.
+	type candidate struct {
+		index int
+		score float64
+	}
+	ranked := make([]candidate, len(indexes))
+	for i, idx := range indexes {
+		mirror := plan.Mirrors[idx]
+		ranked[i] = candidate{idx, d.downloadRoutes.score(routeOriginKey(mirror.URL), mirror.MaxParallel)}
+	}
+	slices.SortStableFunc(ranked, func(a, b candidate) int { return cmp.Compare(b.score, a.score) })
+	for i, c := range ranked {
+		indexes[i] = c.index
+	}
+	return indexes
 }
 
 // downloadRangePrimaryPhysicalNode returns the physical lane the server

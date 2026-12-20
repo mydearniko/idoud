@@ -838,6 +838,26 @@ func TestDownloadResumeRejectsChangedETag(t *testing.T) {
 	}
 }
 
+func TestDownloadRankingPreservesTiesAndRetryEligibility(t *testing.T) {
+	plan := protocol.DownloadPlan{Mirrors: adaptiveTestMirrors(4, 2)}
+	r := protocol.DownloadRange{PrimaryMirror: 2, MirrorIndexes: []int{0, 1, 2, 3}}
+	d := new(downloader)
+	d.ensureRouteState()
+	for i, speed := range []int64{10, 20, 20, 30} {
+		d.downloadRoutes.record(routeOriginKey(plan.Mirrors[i].URL), speed, time.Second, true)
+	}
+	indexes := eligibleDownloadMirrors(plan, r)
+	got := d.downloadCandidatesForAttempt(t.Context(), plan, r, indexes, nil)
+	if fmt.Sprint(got) != "[3 2 1 0]" {
+		t.Fatalf("got %v, want fastest first and planned primary before equally fast peer", got)
+	}
+	tried := map[int]struct{}{3: {}}
+	got = d.downloadCandidatesForAttempt(t.Context(), plan, r, indexes, tried)
+	if fmt.Sprint(got) != "[2 1 0]" || fmt.Sprint(indexes) != "[2 0 1 3]" {
+		t.Fatalf("retry order %v, original eligible mirrors %v", got, indexes)
+	}
+}
+
 func TestDownloadMasterFallbackIsLastTierWithStaleNodeID(t *testing.T) {
 	plan := protocol.DownloadPlan{Mirrors: []protocol.DownloadMirror{
 		{NodeID: "node", URL: "https://node.example/file", FailoverPriority: 0, SupportsRange: true},
