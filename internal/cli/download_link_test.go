@@ -108,8 +108,17 @@ func TestDownloadStalledErrorBody(t *testing.T) {
 						Header: http.Header{"Retry-After": {"1"}}, Body: io.NopCloser(body)}, nil
 				})}
 				start := time.Now()
+				_, err := d.fetchDownloadPlan(t.Context(), downloadRef{planURL: "https://node.example/plan"})
+				var planStatus *downloadStatusError
+				if !errors.As(err, &planStatus) || planStatus.status != 503 || time.Since(start) >= time.Second {
+					t.Fatalf("stalled plan body delayed or masked status: %v after %v", err, time.Since(start))
+				}
+				if err := d.waitDownloadRetry(t.Context()); err != nil || time.Since(start) != time.Second {
+					t.Fatalf("plan retry: %v after %v", err, time.Since(start))
+				}
+				start = time.Now()
 				mirror := protocol.DownloadMirror{URL: "https://node.example/object"}
-				_, err := d.downloadRangeOnce(t.Context(), nil, mirror, protocol.DownloadRange{Size: 1}, 1, "", 0)
+				_, err = d.downloadRangeOnce(t.Context(), nil, mirror, protocol.DownloadRange{Size: 1}, 1, "", 0)
 				var status *downloadStatusError
 				if !errors.As(err, &status) || status.status != 503 || time.Since(start) >= time.Second {
 					t.Fatalf("stalled body delayed or masked status: %v after %v", err, time.Since(start))

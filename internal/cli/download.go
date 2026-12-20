@@ -639,10 +639,11 @@ func (d *downloader) fetchDownloadPlan(ctx context.Context, ref downloadRef) (pr
 	}
 	defer resp.Body.Close()
 	d.observeDownloadRetry(resp)
-	body, readErr := readDownloadPlanBody(resp.Body)
 	if resp.StatusCode != http.StatusOK {
+		drainDownloadError(resp, cancel)
 		return protocol.DownloadPlan{}, &downloadStatusError{status: resp.StatusCode}
 	}
+	body, readErr := readDownloadPlanBody(resp.Body, resp.ContentLength)
 	if readErr != nil {
 		return protocol.DownloadPlan{}, fmt.Errorf("read download plan: %w", readErr)
 	}
@@ -660,15 +661,41 @@ func (d *downloader) fetchDownloadPlan(ctx context.Context, ref downloadRef) (pr
 	return response.DownloadPlan, nil
 }
 
-func readDownloadPlanBody(body io.Reader) ([]byte, error) {
-	data, err := io.ReadAll(io.LimitReader(body, maxPlanBodyBytes+1))
+// Only HTTP/1 needs a drain to reuse a connection. Don't let a stalled
+// error page hold up a plan retry or a switch to the next mirror.
+func drainDownloadError(resp *http.Response, cancel context.CancelFunc) int64 {
+	const limit = 4096
+	if resp.ProtoMajor != 1 || resp.Close || resp.ContentLength == 0 || resp.ContentLength > limit {
+		return 0
+	}
+	deadline := time.AfterFunc(50*time.Millisecond, cancel)
+	n, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, limit))
+	deadline.Stop()
+	return n
+}
+
+func readDownloadPlanBody(body io.Reader, length int64) ([]byte, error) {
+	limit := int64(maxPlanBodyBytes)
+	if length > limit {
+		return nil, fmt.Errorf("download plan body exceeds %d bytes", limit)
+	}
+	var buf bytes.Buffer
+	if length > 0 {
+		limit = length
+		// Leave room for ReadFrom's EOF check without doubling the buffer.
+		buf.Grow(int(length) + bytes.MinRead)
+	}
+	n, err := buf.ReadFrom(io.LimitReader(body, limit+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > maxPlanBodyBytes {
-		return nil, fmt.Errorf("download plan body exceeds %d bytes", maxPlanBodyBytes)
+	if n < length {
+		return nil, io.ErrUnexpectedEOF
 	}
-	return data, nil
+	if n > limit {
+		return nil, fmt.Errorf("download plan body exceeds %d bytes", limit)
+	}
+	return buf.Bytes(), nil
 }
 
 func validateDownloadPlan(plan protocol.DownloadPlan) error {
@@ -1611,13 +1638,7 @@ func (d *downloader) downloadRangeOnce(ctx context.Context, out io.WriterAt, mir
 		}()
 	}
 	if resp.StatusCode != http.StatusPartialContent {
-		// Only HTTP/1 needs a drain to reuse a connection. A stalled error
-		// body must not hold up the next mirror for the range timeout.
-		if resp.ProtoMajor == 1 && !resp.Close && resp.ContentLength != 0 && resp.ContentLength <= 4096 {
-			deadline := time.AfterFunc(50*time.Millisecond, cancel)
-			received, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			deadline.Stop()
-		}
+		received = drainDownloadError(resp, cancel)
 		return "", &downloadStatusError{status: resp.StatusCode, prefix: "mirror returned"}
 	}
 	if resp.ContentLength >= 0 && resp.ContentLength != r.Size {

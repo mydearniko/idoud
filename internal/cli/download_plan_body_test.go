@@ -140,6 +140,31 @@ func TestFetchDownloadPlanRejectsTruncatedBody(t *testing.T) {
 	}
 }
 
+func TestFetchDownloadPlanRejectsInvalidFraming(t *testing.T) {
+	const payload = `{"size":42}`
+	const size = int64(len(payload))
+	finalErr := errors.New("transport failed on final byte")
+	for _, tc := range []struct {
+		length int64
+		err    error
+	}{
+		{size - 1, nil},
+		{size + 1, nil},
+		{size, finalErr},
+		{-1, finalErr},
+	} {
+		d := downloader{opts: options{requestTimeout: time.Second}}
+		d.client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, ContentLength: tc.length,
+				Body: &finalByteErrorReader{data: []byte(payload), err: tc.err}}, nil
+		})}
+		_, err := d.fetchDownloadPlan(context.Background(), downloadRef{planURL: "https://node.example/plan"})
+		if err == nil || (tc.err != nil && !errors.Is(err, tc.err)) {
+			t.Errorf("length %d, final error %v: got %v", tc.length, tc.err, err)
+		}
+	}
+}
+
 func TestFetchDownloadPlanRejectsOverLimitBody(t *testing.T) {
 	body := bytes.Repeat([]byte(" "), maxPlanBodyBytes+1)
 	_, err := fetchPlanFromHandler(t, func(w http.ResponseWriter, _ *http.Request) {
