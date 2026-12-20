@@ -533,6 +533,33 @@ func TestDownloadJoinUsesStandbyHealthWhenGraceElapsedDuringSetup(t *testing.T) 
 	}
 }
 
+func TestDownloadJoinAcceptsStandbyAfterGrace(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	plan := protocol.DownloadPlan{Mirrors: []protocol.DownloadMirror{
+		{NodeID: "primary", URL: "https://primary.example/file", SupportsRange: true},
+		{NodeID: "standby", URL: "https://standby.example/file", FailoverPriority: 1, SupportsRange: true},
+	}}
+	d := &downloader{routes: newRouteCircuitSet()}
+	started := time.Now().Add(-routeProbeJoinGrace)
+	deadline := started.Add(routeProbeTimeout)
+	d.routes.probing(plan.Mirrors[0].URL, deadline)
+	standby := routeOriginKey(plan.Mirrors[1].URL)
+	pending := d.routes.probing(standby, deadline)
+	state := downloadRouteProbeState{downloader: d, eligible: []int{0, 1},
+		results: make(chan string, 1), pending: 2, started: started}
+	go func() {
+		// Leave the primary pending after the one-shot grace check.
+		time.Sleep(20 * time.Millisecond)
+		d.routes.probeSuccess(standby, pending)
+		state.results <- standby
+	}()
+	state.join(ctx, plan)
+	if ctx.Err() != nil || !d.routes.available(standby, time.Now()) {
+		t.Fatal("join did not release the transfer when the standby became ready")
+	}
+}
+
 func TestDownloadHonorsAuthorizedRangeSubset(t *testing.T) {
 	var mu sync.Mutex
 	hits := map[string]int{}

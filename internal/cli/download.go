@@ -1488,7 +1488,8 @@ func (s *downloadRouteProbeState) join(ctx context.Context, plan protocol.Downlo
 	if s == nil {
 		return nil
 	}
-	grace := time.NewTimer(time.Until(s.started.Add(routeProbeJoinGrace)))
+	preferUntil := s.started.Add(routeProbeJoinGrace)
+	grace := time.NewTimer(time.Until(preferUntil))
 	defer grace.Stop()
 	deadline := time.NewTimer(time.Until(s.started.Add(routeProbeTimeout)))
 	defer deadline.Stop()
@@ -1500,9 +1501,11 @@ func (s *downloadRouteProbeState) join(ctx context.Context, plan protocol.Downlo
 	remaining := s.pending
 	for remaining > 0 {
 		select {
-		case <-results:
+		case origin := <-results:
 			remaining--
-			if tierHealthy(d.routes, plan, eligible, bestTier, time.Now()) {
+			// The first usable standby may answer after the grace timer fired.
+			now := time.Now()
+			if (!now.Before(preferUntil) && d.routes.available(origin, now)) || tierHealthy(d.routes, plan, eligible, bestTier, now) {
 				return probes
 			}
 		case <-grace.C:
