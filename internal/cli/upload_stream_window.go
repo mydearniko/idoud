@@ -147,14 +147,12 @@ func (u *uploader) streamParallelLimit(workers int) int {
 	if workers < 1 {
 		return 1
 	}
-	limit := u.streamBufferCountLimit(workers, 0) - 1
-	if limit < 1 {
-		limit = 1
+	limit := u.streamBufferCountLimit(workers, 0)
+	// The minimum pool can look ahead by a byte instead of a whole part.
+	if limit > 2 {
+		limit--
 	}
-	if limit > workers {
-		limit = workers
-	}
-	return limit
+	return min(workers, limit)
 }
 
 // adaptiveStreamController raises the number of complete request bodies only

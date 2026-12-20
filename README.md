@@ -145,7 +145,10 @@ its existing `--verbose` meaning.
   confirmations before reporting success. Route and memory limits still
   apply: with 10 MiB parts, `-M 256MiB` allows up to 24 requests plus
   lookahead. Slow route probes can finish in the background.
-  `-M`/`--stream-memory` sets an explicit cap.
+  The automatic budget accounts for memory managed by Go, including a
+  configured `GOMEMLIMIT`. When only two buffers fit, an unknown-length
+  stream can read one byte ahead to use both while waiting for replies.
+  `-M`/`--stream-memory` overrides the automatic buffer budget.
 - Piped stdin is an automatic upload input, so `producer | idoud` needs no
   stdin flag or filename. When the name is automatic—or `-n`/`--name` is
   extensionless—the CLI incrementally inspects a replayable in-memory prefix,

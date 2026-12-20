@@ -20,16 +20,13 @@ func streamMemoryAvailable() int64 {
 	// buffers are Go heap objects, so ignoring this limit would make the runtime
 	// thrash even when the machine itself still had free RAM.
 	goLimit := debug.SetMemoryLimit(-1)
-	if goLimit > 0 && goLimit < int64(^uint64(0)>>1) {
+	if goLimit < int64(^uint64(0)>>1) {
 		var stats runtime.MemStats
 		runtime.ReadMemStats(&stats)
-		goAvailable := goLimit - int64(stats.HeapAlloc)
-		if goAvailable < 0 {
-			goAvailable = 0
-		}
-		if available <= 0 || goAvailable < available {
-			available = goAvailable
-		}
+		// SetMemoryLimit covers all runtime memory not returned to the OS.
+		// As with cgroups, reserve zero for unknown headroom, not exhaustion.
+		used := int64(stats.Sys - stats.HeapReleased)
+		available = minimumPositiveInt64(available, max(1, goLimit-used))
 	}
 	return available
 }
@@ -71,8 +68,7 @@ func automaticStreamMemoryBudget(available int64) int64 {
 }
 
 // streamBufferLimit returns the total number of complete chunk buffers the
-// streaming pipeline may own. One buffer is reserved by the look-ahead reader
-// so the useful request concurrency is count-1 for an unknown-length stream.
+// streaming pipeline may own. The reader normally uses one for lookahead.
 // ownedBytes is added back to live headroom because it is memory already held
 // by this pool, not competing memory that should progressively lower the cap.
 func streamBufferLimit(workers int, chunkSize, configuredBudget, ownedBytes int64) int {
@@ -92,8 +88,7 @@ func streamBufferLimit(workers int, chunkSize, configuredBudget, ownedBytes int6
 		budget = automaticStreamMemoryBudget(available)
 	}
 	count := int(budget / chunkSize)
-	// Two complete buffers are the protocol minimum: one pending chunk and one
-	// look-ahead read are required to discover the true final chunk without disk.
+	// Keep room for a pending part and a reader even on small machines.
 	if count < 2 {
 		count = 2
 	}

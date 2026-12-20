@@ -526,6 +526,10 @@ func TestUploadProgressParallelReportsUsefulWindow(t *testing.T) {
 	stream := &sourceFile{knownSize: false, stream: strings.NewReader("stream")}
 	got := uploadProgressParallel(uploader, stream, -1)
 	failIf(t, got != 24, "unknown-stream parallel=%d, want bounded useful window", got)
+	uploader.opts.streamMemory = 2 * browserChunkSize
+	if got := uploadProgressParallel(uploader, stream, -1); got != 2 {
+		t.Fatalf("two-buffer stream parallel=%d, want 2", got)
+	}
 }
 
 func TestCommittedUploadProgressSeedsResumeTruthfully(t *testing.T) {

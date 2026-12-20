@@ -459,6 +459,7 @@ func (u *uploader) scatterReadStdin(
 
 	// Hold one completed chunk back so we can mark the true final chunk.
 	var pending *stdinScatterResult
+	var first [1]byte
 
 	flushPending := func() {
 		if pending != nil {
@@ -486,7 +487,32 @@ func (u *uploader) scatterReadStdin(
 			return
 		}
 
-		// Acquire a chunk buffer from pool.
+		// With only two buffers, waiting for the earlier PUT's ACK here
+		// serializes every request. One byte can release the pending part
+		// without borrowing a third buffer, or EOF can mark it final.
+		prefix := 0
+		var prefixErr error
+		if pending != nil && len(pool.free) == 0 {
+			if target, allocated := pool.stats(); target == 2 && allocated == target {
+				started := time.Now()
+				prefix, prefixErr = readStreamPart(ctx, src, first[:], flushPending)
+				if dbg := u.dbg; dbg != nil {
+					debugRecordDuration(&dbg.readNanos, &dbg.readCount, &dbg.readMaxNanos, time.Since(started))
+				}
+				if prefixErr == io.EOF && prefix == 0 {
+					u.debugMarkStdinClosed(true)
+					pending.final = true
+					flushPending()
+					return
+				}
+				if prefixErr != nil && prefixErr != io.EOF {
+					putBuf(pending.chunk.buf)
+					out <- stdinScatterResult{err: prefixErr}
+					return
+				}
+			}
+		}
+
 		var buf []byte
 		poolStart := time.Now()
 		buf, err := pool.acquire(ctx)
@@ -500,9 +526,15 @@ func (u *uploader) scatterReadStdin(
 			debugRecordDuration(&dbg.poolWaitNanos, &dbg.poolWaitCount, &dbg.poolWaitMaxNanos, d)
 		}
 
-		// Read directly into the chunk buffer without an intermediate copy.
+		// Only the lookahead byte needs copying.
 		readStart := time.Now()
-		n, err := readStreamPart(ctx, src, buf[:chunkSize], flushPending)
+		n := copy(buf, first[:prefix])
+		err = prefixErr
+		if err == nil {
+			var m int
+			m, err = readStreamPart(ctx, src, buf[n:chunkSize], flushPending)
+			n += m
+		}
 		if d, dbg := time.Since(readStart), u.dbg; dbg != nil {
 			debugRecordDuration(&dbg.readNanos, &dbg.readCount, &dbg.readMaxNanos, d)
 		}

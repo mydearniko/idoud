@@ -1,9 +1,24 @@
 package cli
 
 import (
+	"runtime/debug"
 	"testing"
 	"time"
 )
+
+func TestExhaustedRuntimeLimitKeepsOnlyRequiredStreamBuffers(t *testing.T) {
+	previous := debug.SetMemoryLimit(-1)
+	defer debug.SetMemoryLimit(previous)
+	for _, limit := range []int64{0, 1} {
+		debug.SetMemoryLimit(limit)
+		if n := streamBufferLimit(64, browserChunkSize, 0, 0); n != 2 {
+			t.Fatalf("limit=%d: got %d buffers, want pending and lookahead only", limit, n)
+		}
+		if policy := automaticArchivePrefetchPolicy(streamMemoryAvailable(), 4); policy.workers != 0 {
+			t.Fatalf("limit=%d: unexpected archive prefetch: %+v", limit, policy)
+		}
+	}
+}
 
 func TestStreamBufferLimitScalesWithHeadroom(t *testing.T) {
 	low := automaticStreamMemoryBudget(256 * 1024 * 1024)

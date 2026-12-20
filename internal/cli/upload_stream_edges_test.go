@@ -37,6 +37,7 @@ func TestStreamProducerErrorIsNotEOF(t *testing.T) {
 		{"partial", "ab", -1, io.ErrUnexpectedEOF},
 		{"wrapped", "abcdx", -1, fmt.Errorf("file shrank: %w", io.ErrUnexpectedEOF)},
 		{"boundary", "abcd", -1, broken},
+		{"lookahead-byte", "abcdefghi", -1, broken},
 		{"declared", "abcd", 4, broken},
 		{"short-declared", "ab", 4, io.EOF},
 	} {
@@ -91,6 +92,36 @@ func TestStreamFragmentedEOFWithTwoBuffers(t *testing.T) {
 					t.Fatalf("final=%t data=%q, want %q", final, got.String(), data)
 				}
 			}
+		})
+	}
+}
+
+func TestStreamTwoBuffersDoNotWaitForConfirmationAtBoundary(t *testing.T) {
+	for _, tail := range []string{"", "i", "ijkl"} {
+		t.Run("tail="+tail, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pool := newStreamBufferPool(4, 2, 2)
+				out := make(chan stdinScatterResult, 3)
+				input := iotest.DataErrReader(strings.NewReader("abcdefgh" + tail))
+				go new(uploader).scatterReadStdin(t.Context(), input, 4, pool, out)
+				synctest.Wait()
+				if len(out) != 2 {
+					t.Fatalf("%d parts before the first confirmation, want two", len(out))
+				}
+				var got strings.Builder
+				final := false
+				for res := range out {
+					if res.err != nil || final {
+						t.Fatalf("unexpected part: %+v", res)
+					}
+					got.Write(res.chunk.buf[:res.chunk.size])
+					final = res.final
+					pool.release(res.chunk.buf)
+				}
+				if !final || got.String() != "abcdefgh"+tail {
+					t.Fatalf("final=%t data=%q", final, got.String())
+				}
+			})
 		})
 	}
 }
