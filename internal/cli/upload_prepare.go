@@ -64,7 +64,7 @@ func (u *uploader) prepareUpload(ctx context.Context, src *sourceFile) error {
 		lastErr = err
 		var reqErr *requestError
 		if !resumeKeyRefreshed && u.canRefreshCompletedResumeTarget(err) {
-			nextKey, refreshErr := refreshUploadResumeKey(u.resumeID, u.opts.uploadKey)
+			nextKey, refreshErr := refreshUploadResumeKey(ctx, u.resumeID, u.opts.uploadKey)
 			if refreshErr != nil {
 				return fmt.Errorf("refresh completed upload resume state: %w", refreshErr)
 			}

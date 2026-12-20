@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -60,16 +61,19 @@ func uploadResumeIdentity(opts options, src *sourceFile) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-func loadUploadResumeState(path string) uploadResumeState {
-	state := uploadResumeState{Version: uploadResumeStateVersion, Records: make(map[string]uploadResumeRecord)}
+func loadUploadResumeState(path string) (uploadResumeState, error) {
 	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return uploadResumeState{Version: uploadResumeStateVersion, Records: make(map[string]uploadResumeRecord)}, nil
+	}
 	if err != nil {
-		return state
+		return uploadResumeState{}, err
 	}
+	var state uploadResumeState
 	if json.Unmarshal(data, &state) != nil || state.Version != uploadResumeStateVersion || state.Records == nil {
-		return uploadResumeState{Version: uploadResumeStateVersion, Records: make(map[string]uploadResumeRecord)}
+		return uploadResumeState{}, fmt.Errorf("invalid upload resume state in %s; file left unchanged", path)
 	}
-	return state
+	return state, nil
 }
 
 func saveUploadResumeState(path string, state uploadResumeState) error {
@@ -98,24 +102,56 @@ func saveUploadResumeState(path string, state uploadResumeState) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	return replaceFilePath(tmp, path)
+	return writeResumeCheckpoint(path, func() []byte { return data })
 }
 
-func replaceFilePath(source string, target string) error {
-	if err := os.Rename(source, target); err == nil {
+// Serialize the read-modify-rename, not the transfer. Use a separate lock
+// file because each checkpoint replaces the previous inode.
+func lockUploadResume(ctx context.Context, path string) (func(), error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	for delay := time.Millisecond; ; delay = min(delay*2, 16*time.Millisecond) {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("lock upload resume state: %w", err)
+		}
+		unlock, err := lockDownloadOutput(path + ".lock")
+		if err == nil {
+			return unlock, nil
+		}
+		// On Unix the prior owner may unlink between create and open.
+		if !errors.Is(err, errDownloadBusy) && !os.IsNotExist(err) {
+			return nil, fmt.Errorf("lock upload resume state: %w", err)
+		}
+		if err := sleepContext(ctx, delay); err != nil {
+			return nil, fmt.Errorf("lock upload resume state: %w", err)
+		}
+	}
+}
+
+func updateUploadResume(ctx context.Context, change func(map[string]uploadResumeRecord) bool) error {
+	path, err := uploadResumeStatePath()
+	if err != nil {
+		return err
+	}
+	unlock, err := lockUploadResume(ctx, path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	state, err := loadUploadResumeState(path)
+	if err != nil {
+		return err
+	}
+	if !change(state.Records) {
 		return nil
 	}
-	if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	return os.Rename(source, target)
+	return saveUploadResumeState(path, state)
 }
 
-func configureUploadResume(opts *options, src *sourceFile) (string, error) {
+func configureUploadResume(ctx context.Context, opts *options, src *sourceFile) (string, error) {
 	if opts == nil || src == nil || opts.speedtest || opts.uploadKeyExplicit {
 		return "", nil
 	}
@@ -123,62 +159,59 @@ func configureUploadResume(opts *options, src *sourceFile) (string, error) {
 	if err != nil || id == "" {
 		return "", err
 	}
-	path, err := uploadResumeStatePath()
+	var rec uploadResumeRecord
+	err = updateUploadResume(ctx, func(records map[string]uploadResumeRecord) bool {
+		rec = records[id]
+		if strings.TrimSpace(rec.UploadKey) == "" {
+			rec.UploadKey = randomUploadKey()
+		}
+		rec.UpdatedAt = time.Now().Unix()
+		if records[id] == rec {
+			return false
+		}
+		records[id] = rec
+		return true
+	})
 	if err != nil {
-		return "", err
-	}
-	state := loadUploadResumeState(path)
-	rec := state.Records[id]
-	if strings.TrimSpace(rec.UploadKey) == "" {
-		rec.UploadKey = randomUploadKey()
-	}
-	rec.UpdatedAt = time.Now().Unix()
-	state.Records[id] = rec
-	if err := saveUploadResumeState(path, state); err != nil {
 		return "", fmt.Errorf("save upload resume state: %w", err)
 	}
 	opts.uploadKey = rec.UploadKey
 	return id, nil
 }
 
-func completeUploadResume(id string) error {
+func completeUploadResume(ctx context.Context, id, key string) error {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return nil
 	}
-	path, err := uploadResumeStatePath()
-	if err != nil {
-		return err
-	}
-	state := loadUploadResumeState(path)
-	delete(state.Records, id)
-	return saveUploadResumeState(path, state)
+	return updateUploadResume(ctx, func(records map[string]uploadResumeRecord) bool {
+		if records[id].UploadKey != key {
+			return false
+		}
+		delete(records, id)
+		return true
+	})
 }
 
-func refreshUploadResumeKey(id, expectedKey string) (string, error) {
+func refreshUploadResumeKey(ctx context.Context, id, expectedKey string) (string, error) {
 	id = strings.TrimSpace(id)
 	expectedKey = strings.TrimSpace(expectedKey)
 	if id == "" {
 		return "", errors.New("missing upload resume identity")
 	}
-	path, err := uploadResumeStatePath()
+	var nextKey string
+	err := updateUploadResume(ctx, func(records map[string]uploadResumeRecord) bool {
+		if current := strings.TrimSpace(records[id].UploadKey); current != "" && current != expectedKey {
+			nextKey = current
+			return false
+		}
+		for nextKey == "" || nextKey == expectedKey {
+			nextKey = randomUploadKey()
+		}
+		records[id] = uploadResumeRecord{UploadKey: nextKey, UpdatedAt: time.Now().Unix()}
+		return true
+	})
 	if err != nil {
-		return "", err
-	}
-	state := loadUploadResumeState(path)
-	rec := state.Records[id]
-	if current := strings.TrimSpace(rec.UploadKey); current != "" && current != expectedKey {
-		return current, nil
-	}
-
-	nextKey := randomUploadKey()
-	for nextKey == "" || nextKey == expectedKey {
-		nextKey = randomUploadKey()
-	}
-	rec.UploadKey = nextKey
-	rec.UpdatedAt = time.Now().Unix()
-	state.Records[id] = rec
-	if err := saveUploadResumeState(path, state); err != nil {
 		return "", fmt.Errorf("save refreshed upload resume state: %w", err)
 	}
 	return nextKey, nil

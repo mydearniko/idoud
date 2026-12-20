@@ -190,7 +190,7 @@ func TestPrepareUploadRetriesTransientMasterFailure(t *testing.T) {
 }
 
 func TestPrepareUploadRefreshesCompletedAutomaticResumeTarget(t *testing.T) {
-	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	isolateUploadCache(t)
 	const resumeID = "completed-upload-resume"
 	const previousKey = "completed-upload-key"
 	statePath, err := uploadResumeStatePath()
@@ -253,7 +253,8 @@ func TestPrepareUploadRefreshesCompletedAutomaticResumeTarget(t *testing.T) {
 	if requestKeys[1] == "" || requestKeys[1] == previousKey {
 		t.Fatalf("refreshed upload key=%q, want a new key", requestKeys[1])
 	}
-	state := loadUploadResumeState(statePath)
+	state, err := loadUploadResumeState(statePath)
+	requireNoError(t, err, "read refreshed key")
 	if got := state.Records[resumeID].UploadKey; got != requestKeys[1] {
 		t.Fatalf("persisted upload key=%q, want %q", got, requestKeys[1])
 	}

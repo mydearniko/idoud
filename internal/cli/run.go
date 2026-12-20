@@ -125,8 +125,13 @@ func runTransfer(args []string) int {
 	stopCancellationCleanup := context.AfterFunc(ctx, safeCleanup)
 	defer stopCancellationCleanup()
 
-	resumeID, err := configureUploadResume(&opts, src)
+	resumeID, err := configureUploadResume(ctx, &opts, src)
 	if err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			out.printTransferCanceled("upload")
+			strictWriteWall("upload", interruptExitCode, ctx.Err())
+			return interruptExitCode
+		}
 		out.printInputError(err)
 		strictWriteWall("upload", 1, err)
 		return 1
@@ -180,7 +185,7 @@ func runTransfer(args []string) int {
 	}
 	strictWriteWallInfo("upload", 0, nil, strictInfo)
 	if resumeID != "" {
-		_ = completeUploadResume(resumeID)
+		_ = completeUploadResume(ctx, resumeID, u.opts.uploadKey)
 	}
 
 	out.printSuccess(src, finalURL)

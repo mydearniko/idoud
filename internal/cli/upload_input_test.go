@@ -89,7 +89,7 @@ func TestUploadInputReplacedPreservingMtime(t *testing.T) {
 	first, cleanup, err := openSource(t.Context(), path, opts)
 	requireNoError(t, err, "open original")
 	defer cleanup()
-	_, err = configureUploadResume(&opts, first)
+	_, err = configureUploadResume(t.Context(), &opts, first)
 	requireNoError(t, err, "first token")
 	oldKey := opts.uploadKey
 	stamp := first.input.initial.ModTime()
@@ -102,7 +102,7 @@ func TestUploadInputReplacedPreservingMtime(t *testing.T) {
 	second, cleanup, err := openSource(t.Context(), path, opts)
 	requireNoError(t, err, "open replacement")
 	defer cleanup()
-	_, err = configureUploadResume(&opts, second)
+	_, err = configureUploadResume(t.Context(), &opts, second)
 	requireNoError(t, err, "second token")
 	if opts.uploadKey == oldKey {
 		t.Fatal("replacement would reuse previous chunks")

@@ -1136,7 +1136,7 @@ func (q *downloadCheckpointQueue) flush() error {
 	started := time.Now()
 	// Other workers can enqueue while the temporary file is being opened.
 	// Only the writer holding writeMu can drain the queue.
-	q.err = writeDownloadCheckpoint(q.path, q.snapshot)
+	q.err = writeResumeCheckpoint(q.path, q.snapshot)
 	q.stats.addCheckpoint(time.Since(started))
 	return q.err
 }
@@ -1205,10 +1205,10 @@ func saveDownloadResumeState(path string, state downloadResumeState) error {
 	if existing, readErr := os.ReadFile(path); readErr == nil && bytes.Equal(existing, data) {
 		return nil
 	}
-	return writeDownloadCheckpoint(path, func() []byte { return data })
+	return writeResumeCheckpoint(path, func() []byte { return data })
 }
 
-func writeDownloadCheckpoint(path string, snapshot func() []byte) error {
+func writeResumeCheckpoint(path string, snapshot func() []byte) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".idoud-checkpoint-*")
 	if err != nil {
 		return err
