@@ -88,6 +88,7 @@ func (d *downloader) downloadPlanToStdout(ctx context.Context, plan protocol.Dow
 	}
 	pending := min(2*workers, slotCap, len(ranges))
 	d.rangeWorkers = workers
+	d.remaining.Store(int64(len(ranges)))
 
 	ctx, cancel := context.WithCancelCause(ctx)
 	out, releaseOutput := interruptibleDownloadOutput(ctx, out)

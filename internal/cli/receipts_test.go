@@ -117,7 +117,7 @@ func runRangeReceiptFixture(t *testing.T, rangeReceipts bool) string {
 	var putErr, getErr error
 	stderr := captureStderr(t, func() {
 		_, putStatus, putErr = u.uploadChunkOnce(context.Background(), src, 0, false, 0)
-		_, getErr = d.downloadRangeOnce(context.Background(), out, protocol.DownloadMirror{URL: getURL}, rangeSpec, int64(len(payload)), "", 0)
+		_, getErr = d.downloadRangeOnce(context.Background(), out, protocol.DownloadMirror{URL: getURL}, rangeSpec, int64(len(payload)), "", 0, nil)
 	})
 	requireNoError(t, putErr, "chunk PUT failed: %v")
 	requireNoError(t, getErr, "range GET failed: %v")

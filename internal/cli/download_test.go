@@ -662,7 +662,7 @@ func TestDownloadProgressRollsBackPartialRange(t *testing.T) {
 		client: server.Client(),
 		ui:     ui,
 	}
-	_, err = d.downloadRangeOnce(context.Background(), output, protocol.DownloadMirror{URL: server.URL}, protocol.DownloadRange{Offset: 0, End: 7, Size: 8}, 8, "", 0)
+	_, err = d.downloadRangeOnce(context.Background(), output, protocol.DownloadMirror{URL: server.URL}, protocol.DownloadRange{Offset: 0, End: 7, Size: 8}, 8, "", 0, nil)
 	fatalIf(t, err == nil, "partial range unexpectedly succeeded")
 	if got := ui.transferred.Load(); got != 0 {
 		t.Fatalf("partial failed range left progress at %d bytes, want 0", got)

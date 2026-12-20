@@ -118,7 +118,7 @@ func TestDownloadStalledErrorBody(t *testing.T) {
 				}
 				start = time.Now()
 				mirror := protocol.DownloadMirror{URL: "https://node.example/object"}
-				_, err = d.downloadRangeOnce(t.Context(), nil, mirror, protocol.DownloadRange{Size: 1}, 1, "", 0)
+				_, err = d.downloadRangeOnce(t.Context(), nil, mirror, protocol.DownloadRange{Size: 1}, 1, "", 0, nil)
 				var status *downloadStatusError
 				if !errors.As(err, &status) || status.status != 503 || time.Since(start) >= time.Second {
 					t.Fatalf("stalled body delayed or masked status: %v after %v", err, time.Since(start))
@@ -177,7 +177,7 @@ func TestDownloadTrickle(t *testing.T) {
 			return &http.Response{StatusCode: 206, ContentLength: size, Body: io.NopCloser(body)}, nil
 		})}
 		start := time.Now()
-		digest, err := d.downloadRangeOnce(t.Context(), stdoutRangeBuffer{data: make([]byte, 1024)}, protocol.DownloadMirror{URL: "https://node.example/object"}, protocol.DownloadRange{Size: size, End: size - 1}, size, "", 0)
+		digest, err := d.downloadRangeOnce(t.Context(), stdoutRangeBuffer{data: make([]byte, 1024)}, protocol.DownloadMirror{URL: "https://node.example/object"}, protocol.DownloadRange{Size: size, End: size - 1}, size, "", 0, nil)
 		if !errors.Is(err, context.DeadlineExceeded) || digest != "" || time.Since(start) != defaultChunkTimeout {
 			t.Fatalf("trickle held range for %v, digest=%q err=%v", time.Since(start), digest, err)
 		}
@@ -204,7 +204,7 @@ func pacedRange(ctx context.Context, opts options, data []byte, step time.Durati
 	})}
 	d := downloader{opts: opts, client: client}
 	buf := stdoutRangeBuffer{data: make([]byte, size)}
-	digest, err := d.downloadRangeOnce(ctx, buf, protocol.DownloadMirror{URL: "https://node.example/data"}, protocol.DownloadRange{Size: size, End: size - 1}, size, "", 0)
+	digest, err := d.downloadRangeOnce(ctx, buf, protocol.DownloadMirror{URL: "https://node.example/data"}, protocol.DownloadRange{Size: size, End: size - 1}, size, "", 0, nil)
 	return digest, buf.data, err
 }
 
@@ -238,6 +238,88 @@ func TestDownloadCompetingRanges(t *testing.T) {
 				err := d.downloadPlanToStdout(t.Context(), plan, &got)
 				if err != nil || gets.Load() != parts || !bytes.Equal(data, got.Bytes()) || time.Since(start) != parts*64*step {
 					t.Fatalf("elapsed=%v GETs=%d saved=%d err=%v", time.Since(start), gets.Load(), got.Len(), err)
+				}
+			})
+		})
+	}
+}
+
+func TestDownloadSilentLastRange(t *testing.T) {
+	const parts, size = 8, 4096
+	data := make([]byte, parts*size)
+	_, _ = rand.NewChaCha8([32]byte{49}).Read(data)
+	for _, tc := range []struct {
+		name string
+		wait time.Duration
+		gets int32
+	}{
+		{"headers", 30 * time.Second, 9},
+		{"body", 30 * time.Second, 9},
+		{"partial", defaultChunkTimeout + time.Millisecond, 9},
+		{"restricted", defaultChunkTimeout, 8},
+		{"explicit", 70 * time.Second, 9},
+		{"two silent", defaultChunkTimeout, 10},
+		{"pause", 23 * time.Second, 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				plan := protocol.DownloadPlan{FileID: "silent", Size: int64(len(data)), Mirrors: adaptiveTestMirrors(2, 4)}
+				for i := range parts {
+					plan.Ranges = append(plan.Ranges, protocol.DownloadRange{Index: i, Offset: int64(i * size), Size: size,
+						End: int64((i+1)*size - 1), PrimaryMirror: i % 2})
+				}
+				if tc.name == "restricted" {
+					plan.Ranges[parts-1].MirrorIndexes = []int{1}
+				}
+				d := downloader{opts: options{download: true, downloadStdout: true, parallel: parts, requestTimeout: defaultChunkTimeout}}
+				if tc.name == "explicit" {
+					d.opts.requestTimeout, d.opts.requestTimeoutSet = tc.wait, true
+				}
+				var seen [parts]atomic.Int32
+				d.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if r.URL.Path == "/v1/health" {
+						return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+					}
+					first, last, ok := parseTestRange(r.Header.Get("Range"))
+					if !ok {
+						return nil, errors.New("missing range")
+					}
+					i := first / size
+					body := &pacedDownload{ctx: r.Context(), data: data[first : last+1], step: time.Millisecond, stallAt: -1}
+					if seen[i].Add(1) == 1 && (i == parts-1 || tc.name == "two silent" && i == parts-2) {
+						switch tc.name {
+						case "headers":
+							<-r.Context().Done()
+							return nil, r.Context().Err()
+						case "pause":
+							time.Sleep(tc.wait)
+						case "partial":
+							body.stallAt = size - 256
+						default:
+							body.stallAt = size
+						}
+					}
+					return &http.Response{StatusCode: 206, ContentLength: size, Body: io.NopCloser(body),
+						Header: http.Header{"Content-Range": {fmt.Sprintf("bytes %d-%d/%d", first, last, len(data))}}}, nil
+				})}
+				start := time.Now()
+				var got bytes.Buffer
+				err := d.downloadPlanToStdout(t.Context(), plan, &got)
+				want := tc.wait + size/256*time.Millisecond
+				if tc.name == "restricted" {
+					want = tc.wait
+					if err == nil || !bytes.Equal(got.Bytes(), data[:len(data)-size]) {
+						t.Fatalf("restricted range: %v, %d bytes", err, got.Len())
+					}
+				} else if err != nil || !bytes.Equal(got.Bytes(), data) {
+					t.Fatalf("download: %v, %d bytes", err, got.Len())
+				}
+				var gets int32
+				for i := range seen {
+					gets += seen[i].Load()
+				}
+				if elapsed := time.Since(start); elapsed != want || gets != tc.gets {
+					t.Fatalf("got %v and %d GETs, want %v and %d", elapsed, gets, want, tc.gets)
 				}
 			})
 		})

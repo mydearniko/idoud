@@ -39,6 +39,7 @@ type downloader struct {
 	retryAt        time.Time
 	resumeDeadline time.Time
 	rangeWorkers   int // fixed before starting workers, including the stdout buffer cap
+	remaining      atomic.Int64
 }
 
 // The public download quota is per IP, not per alias. Publish the longest
@@ -154,7 +155,7 @@ type downloadRouteLoad struct {
 	inFlight    int
 	cap         int
 	bytesPerSec float64
-	latency     time.Duration
+	lastSuccess time.Time
 	updates     int
 }
 
@@ -342,15 +343,12 @@ func (m *downloadRouteMonitor) record(origin string, bytes int64, elapsed time.D
 	}
 	if success {
 		state.bytesPerSec += (speed - state.bytesPerSec) * weight
-		if state.updates == 1 {
-			state.latency = elapsed
-		} else {
-			state.latency += time.Duration(float64(elapsed-state.latency) * weight)
-		}
+		state.lastSuccess = time.Now()
 	} else {
 		// A failed range is a strong signal that this route's recent speed
 		// estimate was optimistic; let a same-tier peer win the next choice.
 		state.bytesPerSec *= 0.5
+		state.lastSuccess = time.Time{}
 	}
 	m.mu.Unlock()
 }
@@ -895,6 +893,7 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 
 	workers := d.downloadWorkerCount(plan, pendingRanges)
 	d.rangeWorkers = workers
+	d.remaining.Store(int64(len(pendingRanges)))
 	jobs := make(chan protocol.DownloadRange)
 	errCh := make(chan error, 1)
 	ctx, cancel := context.WithCancel(ctx)
@@ -1294,7 +1293,12 @@ func (d *downloader) downloadRangeWithRetry(ctx context.Context, out io.WriterAt
 			if d.phaseStats != nil && downloadIsMasterFallback(mirror.URL) {
 				d.phaseStats.masterGET.Add(1)
 			}
-			digest, err := d.downloadRangeOnce(ctx, out, mirror, r, plan.Size, plan.ETag, attempt)
+			var canSwitch func() bool
+			if attempt == 0 && len(tried) == 1 && len(candidates) > 1 && !d.opts.requestTimeoutSet &&
+				downloadMirrorTierOf(mirror, next, plan).kind == downloadTierNode {
+				canSwitch = func() bool { return d.hasDownloadPeer(plan, candidates, origin, started) }
+			}
+			digest, err := d.downloadRangeOnce(ctx, out, mirror, r, plan.Size, plan.ETag, attempt, canSwitch)
 			attemptElapsed := time.Since(started)
 			d.phaseStats.addTransfer(attemptElapsed)
 			if err != nil && downloadFileError(err) {
@@ -1307,6 +1311,7 @@ func (d *downloader) downloadRangeWithRetry(ctx context.Context, out io.WriterAt
 					d.routes.probeSuccess(mirror.URL, before)
 				}
 				d.downloadRoutes.end(origin)
+				d.remaining.Add(-1)
 				success = true
 				return digest, nil
 			}
@@ -1536,7 +1541,32 @@ func validDownloadETag(tags []string, planETag string) bool {
 	return len(tags) == 0 || len(tags) == 1 && (planETag == "" || strings.TrimSpace(tags[0]) == planETag)
 }
 
-func (d *downloader) downloadRangeOnce(ctx context.Context, out io.WriterAt, mirror protocol.DownloadMirror, r protocol.DownloadRange, planSize int64, planETag string, attempt int) (digest string, retErr error) {
+// A healthy probe is not proof that a peer can serve this file. Require a
+// successful range since this GET started, on a different free origin from
+// the same authorized tier. Never issue a parallel copy of the request.
+func (d *downloader) hasDownloadPeer(plan protocol.DownloadPlan, candidates []int, origin string, started time.Time) bool {
+	if d.remaining.Load() != 1 {
+		return false
+	}
+	for _, idx := range candidates {
+		mirror := plan.Mirrors[idx]
+		key := routeOriginKey(mirror.URL)
+		if key == origin || !d.routes.available(mirror.URL, time.Now()) {
+			continue
+		}
+		m := d.downloadRoutes
+		m.mu.Lock()
+		state := m.loads[key]
+		ready := state != nil && state.lastSuccess.After(started) && state.canStart(mirror.MaxParallel)
+		m.mu.Unlock()
+		if ready {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *downloader) downloadRangeOnce(ctx context.Context, out io.WriterAt, mirror protocol.DownloadMirror, r protocol.DownloadRange, planSize int64, planETag string, attempt int, canSwitch func() bool) (digest string, retErr error) {
 	// Sharing a 256 kbit/s link between eight ranges can take 44 minutes
 	// even when all readers make steady progress. Scale only the hard cap,
 	// not the idle time or a user-specified deadline. Never scale by file size.
@@ -1547,8 +1577,19 @@ func (d *downloader) downloadRangeOnce(ctx context.Context, out io.WriterAt, mir
 	}
 	reqCtx, cancel, idle := transferRequestContext(ctx, d.opts.requestTimeout, progressBudget)
 	defer cancel()
+	// An isolated silent GET can use the normal failover path early. A
+	// single byte restores the usual idle budget, even on very slow links.
+	var firstByte *time.Timer
+	if canSwitch != nil {
+		firstByte = time.AfterFunc(30*time.Second, func() {
+			if canSwitch() {
+				cancel()
+			}
+		})
+		defer firstByte.Stop()
+	}
 	defer func() {
-		// Only the idle timer cancels a live parent's attempt. Preserve the
+		// Both inactivity timers can cancel a live parent's attempt. Preserve the
 		// timeout classification for retry routing, not a user interruption.
 		if idle != nil && reqCtx.Err() == context.Canceled && ctx.Err() == nil && errors.Is(retErr, context.Canceled) {
 			retErr = context.DeadlineExceeded
@@ -1656,6 +1697,10 @@ func (d *downloader) downloadRangeOnce(ctx context.Context, out io.WriterAt, mir
 		}()
 	}
 	track := func(n int) {
+		if firstByte != nil && n > 0 {
+			firstByte.Stop()
+			firstByte = nil
+		}
 		attemptBytes += int64(n)
 		// A byte every minute must not occupy a worker for hours. Even
 		// 200 readers at 256 kbit/s share about 19 KiB each per timeout.

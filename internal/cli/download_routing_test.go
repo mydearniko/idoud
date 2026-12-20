@@ -641,7 +641,7 @@ func TestDownloadRejectsMisalignedEqualLengthContentRange(t *testing.T) {
 	}
 	defer f.Close()
 	d := &downloader{opts: options{requestTimeout: time.Second}, client: srv.Client()}
-	_, err = d.downloadRangeOnce(context.Background(), f, protocol.DownloadMirror{URL: srv.URL}, protocol.DownloadRange{Offset: 0, End: 17, Size: 18}, 26, "", 0)
+	_, err = d.downloadRangeOnce(context.Background(), f, protocol.DownloadMirror{URL: srv.URL}, protocol.DownloadRange{Offset: 0, End: 17, Size: 18}, 26, "", 0, nil)
 	if err == nil {
 		t.Fatal("misaligned 206 accepted")
 	}
