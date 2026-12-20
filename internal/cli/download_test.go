@@ -111,6 +111,40 @@ func TestDownloadCheckpointQueuePersistsConcurrentCompletions(t *testing.T) {
 	}
 }
 
+func TestDownloadCheckpointVisibleWhenWorkerReturns(t *testing.T) {
+	const workers = 16
+	path := filepath.Join(t.TempDir(), "resume.json")
+	checkpoint, err := newDownloadCheckpoint(downloadResumeState{Version: 1, Size: workers}, nil)
+	requireNoError(t, err, "build checkpoint")
+	q := downloadCheckpointQueue{checkpoint: &checkpoint, path: path}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := int64(0); i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := protocol.DownloadRange{Offset: i, End: i, Size: 1}
+			digest := downloadTestRangeDigest([]byte{byte(i)})
+			<-start
+			q.enqueue(r, digest)
+			if err := q.flush(); err != nil {
+				t.Error(err)
+				return
+			}
+			// Simulate an interruption before this worker takes another job.
+			q.writeMu.Lock()
+			state := loadDownloadResumeState(path)
+			q.writeMu.Unlock()
+			key := downloadRangeKey(r)
+			if !state.Completed[key] || state.Digests[key] != digest {
+				t.Errorf("missing checkpoint for %s", key)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+}
+
 func BenchmarkVerifyDownloadCheckpoint(b *testing.B) {
 	file, err := os.CreateTemp(b.TempDir(), "resume")
 	if err != nil {
@@ -160,9 +194,10 @@ func TestDownloadCheckpointPreservesVerifiedRangesAcrossInterruptions(t *testing
 	for _, batch := range [][]int{order[:3], order[3:]} {
 		checkpoint, err := newDownloadCheckpoint(state, plan.Ranges)
 		requireNoError(t, err, "build checkpoint")
+		queue := downloadCheckpointQueue{checkpoint: &checkpoint, path: path + ".json"}
 		for _, i := range batch {
-			checkpoint.add(plan.Ranges[i], downloadTestRangeDigest(data[i:i+1]))
-			requireNoError(t, checkpoint.save(path+".json"), "persist range")
+			queue.enqueue(plan.Ranges[i], downloadTestRangeDigest(data[i:i+1]))
+			requireNoError(t, queue.flush(), "persist range")
 			got := loadDownloadResumeState(path + ".json")
 			requireNoError(t, verifyDownloadCheckpoint(t.Context(), file, plan, &got), "verify checkpoint")
 			if got.Version != 1 || got.FileID != plan.FileID || got.Size != plan.Size || got.ETag != plan.ETag ||

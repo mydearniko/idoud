@@ -1106,19 +1106,27 @@ func (q *downloadCheckpointQueue) flush() error {
 		return q.err
 	}
 	q.mu.Lock()
-	if len(q.pending) == 0 {
-		q.mu.Unlock()
+	pending := len(q.pending) > 0
+	q.mu.Unlock()
+	if !pending {
 		return nil // An earlier writer included this worker's range.
 	}
 	started := time.Now()
+	// Other workers can enqueue while the temporary file is being opened.
+	// Only the writer holding writeMu can drain the queue.
+	q.err = writeDownloadCheckpoint(q.path, q.snapshot)
+	q.stats.addCheckpoint(time.Since(started))
+	return q.err
+}
+
+func (q *downloadCheckpointQueue) snapshot() []byte {
+	q.mu.Lock()
 	for _, entry := range q.pending {
 		q.checkpoint.add(entry.r, entry.digest)
 	}
 	q.pending = q.pending[:0]
 	q.mu.Unlock()
-	q.err = q.checkpoint.save(q.path)
-	q.stats.addCheckpoint(time.Since(started))
-	return q.err
+	return q.checkpoint.bytes()
 }
 
 func newDownloadCheckpoint(state downloadResumeState, ranges []protocol.DownloadRange) (downloadCheckpoint, error) {
@@ -1155,14 +1163,14 @@ func (c *downloadCheckpoint) add(r protocol.DownloadRange, digest string) {
 	c.completed = append(c.completed, ":true"...)
 }
 
-func (c *downloadCheckpoint) save(path string) error {
+func (c *downloadCheckpoint) bytes() []byte {
 	// Reuse the suffix space on the next save, keeping only the growing
 	// prefix. No pending worker retains the serialized image.
 	data := append(c.digests, `},"completed":{`...)
 	data = append(data, c.completed...)
 	data = append(data, '}', '}')
 	c.digests = data[:len(c.digests)]
-	return writeDownloadCheckpoint(path, data)
+	return data
 }
 
 func saveDownloadResumeState(path string, state downloadResumeState) error {
@@ -1175,15 +1183,15 @@ func saveDownloadResumeState(path string, state downloadResumeState) error {
 	if existing, readErr := os.ReadFile(path); readErr == nil && bytes.Equal(existing, data) {
 		return nil
 	}
-	return writeDownloadCheckpoint(path, data)
+	return writeDownloadCheckpoint(path, func() []byte { return data })
 }
 
-func writeDownloadCheckpoint(path string, data []byte) error {
+func writeDownloadCheckpoint(path string, snapshot func() []byte) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".idoud-checkpoint-*")
 	if err != nil {
 		return err
 	}
-	_, err = tmp.Write(data)
+	_, err = tmp.Write(snapshot())
 	if closeErr := tmp.Close(); err == nil {
 		err = closeErr
 	}
