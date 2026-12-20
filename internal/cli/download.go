@@ -640,7 +640,7 @@ func (d *downloader) fetchDownloadPlan(ctx context.Context, ref downloadRef) (pr
 	defer resp.Body.Close()
 	d.observeDownloadRetry(resp)
 	if resp.StatusCode != http.StatusOK {
-		drainDownloadError(resp, cancel)
+		drainHTTPError(resp, cancel)
 		return protocol.DownloadPlan{}, &downloadStatusError{status: resp.StatusCode}
 	}
 	body, readErr := readDownloadPlanBody(resp.Body, resp.ContentLength)
@@ -659,19 +659,6 @@ func (d *downloader) fetchDownloadPlan(ctx context.Context, ref downloadRef) (pr
 	}
 	response.DownloadPlan.Size = response.Size.value
 	return response.DownloadPlan, nil
-}
-
-// Only HTTP/1 needs a drain to reuse a connection. Don't let a stalled
-// error page hold up a plan retry or a switch to the next mirror.
-func drainDownloadError(resp *http.Response, cancel context.CancelFunc) int64 {
-	const limit = 4096
-	if resp.ProtoMajor != 1 || resp.Close || resp.ContentLength == 0 || resp.ContentLength > limit {
-		return 0
-	}
-	deadline := time.AfterFunc(50*time.Millisecond, cancel)
-	n, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, limit))
-	deadline.Stop()
-	return n
 }
 
 func readDownloadPlanBody(body io.Reader, length int64) ([]byte, error) {
@@ -1472,9 +1459,7 @@ func (d *downloader) launchDownloadRouteProbes(ctx context.Context, plan protoco
 				d.routes.failure(origin, 0, err)
 				return
 			}
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-			_ = resp.Body.Close()
-			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			if !routeProbeOK(resp, cancel) {
 				d.routes.failure(origin, http.StatusServiceUnavailable, &downloadStatusError{status: resp.StatusCode, prefix: "health probe returned"})
 				return
 			}
@@ -1641,7 +1626,7 @@ func (d *downloader) downloadRangeOnce(ctx context.Context, out io.WriterAt, mir
 		}()
 	}
 	if resp.StatusCode != http.StatusPartialContent {
-		received = drainDownloadError(resp, cancel)
+		received = drainHTTPError(resp, cancel)
 		return "", &downloadStatusError{status: resp.StatusCode, prefix: "mirror returned"}
 	}
 	if resp.ContentLength >= 0 && resp.ContentLength != r.Size {

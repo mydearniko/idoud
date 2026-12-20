@@ -131,6 +131,43 @@ func TestDownloadStalledErrorBody(t *testing.T) {
 	}
 }
 
+func TestRouteProbeStalledErrorBody(t *testing.T) {
+	for _, major := range []int{1, 2} {
+		t.Run(fmt.Sprintf("HTTP%d", major), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if r.URL.Host == "a2.example" {
+						return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+					}
+					body := &pacedDownload{ctx: r.Context(), data: []byte("error"), stallAt: 5}
+					return &http.Response{ProtoMajor: major, StatusCode: 503, ContentLength: 5, Body: io.NopCloser(body)}, nil
+				})}
+				d := downloader{client: client}
+				plan := protocol.DownloadPlan{Mirrors: []protocol.DownloadMirror{
+					{NodeID: "a", URL: "https://a.example/file", SupportsRange: true},
+					{NodeID: "a", URL: "https://a1.example/file", SupportsRange: true},
+				}}
+				start := time.Now()
+				probes := d.launchDownloadRouteProbes(t.Context(), plan, []protocol.DownloadRange{{Size: 1, MirrorIndexes: []int{0, 1}}})
+				probes.join(t.Context(), plan)
+				if time.Since(start) >= routeProbeJoinGrace || d.routes.available(plan.Mirrors[0].URL, time.Now()) {
+					t.Fatalf("failed download probes took %v", time.Since(start))
+				}
+				u, src := stagedAliasPlan(t, []int{0})
+				src.knownSize, src.size = true, 8*u.opts.chunkSize
+				u.client = client
+				start = time.Now()
+				u.probeUploadRoutes(t.Context(), src)
+				target, err := u.selectUploadRoute(src, 0)
+				requireNoError(t, err, "select upload route")
+				if target.rawURL != src.uploadAliasTargets[0][2].rawURL || time.Since(start) >= routeProbeJoinGrace {
+					t.Fatalf("slow escape from failed upload probes: %v", time.Since(start))
+				}
+			})
+		})
+	}
+}
+
 func TestDownloadTrickle(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const size = 10 << 20

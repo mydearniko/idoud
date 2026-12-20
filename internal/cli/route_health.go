@@ -529,6 +529,29 @@ func (u *uploader) waitForUploadRouteProbeJoin(
 	u.logf("route probe join ready elapsed=%s pending_routes=%d", time.Since(started), pendingResults)
 }
 
+// Only HTTP/1 needs a drain to reuse a connection. A stalled error page
+// must not delay a retry or the choice of a working route.
+func drainHTTPError(resp *http.Response, cancel context.CancelFunc) int64 {
+	const limit = 4096
+	if resp.ProtoMajor != 1 || resp.Close || resp.ContentLength == 0 || resp.ContentLength > limit {
+		return 0
+	}
+	deadline := time.AfterFunc(50*time.Millisecond, cancel)
+	n, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, limit))
+	deadline.Stop()
+	return n
+}
+
+func routeProbeOK(resp *http.Response, cancel context.CancelFunc) bool {
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		drainHTTPError(resp, cancel)
+		return false
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	return true
+}
+
 func (u *uploader) probeUploadRoutes(ctx context.Context, src *sourceFile) {
 	if u == nil || src == nil {
 		return
@@ -640,9 +663,7 @@ func (u *uploader) probeUploadRoutes(ctx context.Context, src *sourceFile) {
 				u.logf("route probe failed origin=%s stage=%d err=%v", origin, stage, probeErr)
 				return
 			}
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-			_ = resp.Body.Close()
-			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			if !routeProbeOK(resp, cancel) {
 				u.routes.failure(target.rawURL, http.StatusServiceUnavailable, &requestError{status: resp.StatusCode})
 				u.logf("route probe failed origin=%s stage=%d status=%d", origin, stage, resp.StatusCode)
 				return
