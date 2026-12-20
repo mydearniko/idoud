@@ -335,14 +335,18 @@ func (u *uploader) warmConnections(ctx context.Context, src *sourceFile, count i
 	if src == nil || !uploadHasPendingPayload(u, src) {
 		return
 	}
-	// A single replayable PUT can establish its own connection. Waiting for
-	// a health response first costs a round trip without warming later parts.
-	// Keep the probe for streams and plans without a same-node retry route.
-	if u != nil && u.aliasPlan && u.subdomains == nil && src.readerAt != nil &&
+	// A replayable PUT can open its own connection when there is no
+	// other origin or it can retry on a scheduled sibling alias.
+	if u != nil && u.subdomains == nil && src.readerAt != nil &&
 		src.knownSize && src.size > 0 && src.size <= u.opts.chunkSize {
 		primary := src.uploadRouteTargets
-		preferred := scheduledUploadRouteIndex(src, len(primary), 0)
-		if len(scheduledUploadCandidates(src, primary, preferred)) > 1 {
+		if len(primary) == 1 && len(src.uploadFallbackTargets) == 0 && u.opts.serverBase != nil {
+			target := primary[0].parsedURL
+			if target != nil && target.Scheme == u.opts.serverBase.Scheme && target.Host == u.opts.serverBase.Host {
+				return
+			}
+		}
+		if u.aliasPlan && len(scheduledUploadCandidates(src, primary, scheduledUploadRouteIndex(src, len(primary), 0))) > 1 {
 			return
 		}
 	}

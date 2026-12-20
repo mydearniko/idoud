@@ -87,6 +87,36 @@ func TestQueuedUploadSkipsFailedAliases(t *testing.T) {
 	}
 }
 
+func TestSinglePartFileProbesOnlyForDistinctMaster(t *testing.T) {
+	for _, tc := range []struct {
+		base, want string
+		status     int
+	}{
+		{"https://one.example", "PUT one.example;", http.StatusServiceUnavailable},
+		{"https://one.example:8443", "GET one.example;PUT one.example:8443;", http.StatusOK},
+	} {
+		t.Run(tc.base, func(t *testing.T) {
+			u := &uploader{opts: options{serverBase: mustParseURL(t, tc.base), chunkSize: 4, requestTimeout: time.Second}}
+			src := &sourceFile{readerAt: bytes.NewReader([]byte("data")), size: 4, knownSize: true}
+			requireNoError(t, u.applyPreparedUploadTargets(src, []string{"https://one.example/Route2/file.bin"}, nil), "set direct target")
+			var calls string
+			u.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				calls += r.Method + " " + r.URL.Host + ";"
+				status := http.StatusServiceUnavailable
+				if r.URL.Host == "one.example:8443" {
+					status = http.StatusOK
+				}
+				return &http.Response{StatusCode: status, Body: http.NoBody}, nil
+			})}
+			u.warmConnections(t.Context(), src, 0)
+			_, status, err := u.uploadChunkOnce(t.Context(), src, 0, true, 0)
+			if calls != tc.want || status != tc.status || (err == nil) != (status == http.StatusOK) {
+				t.Fatalf("requests=%q status=%d err=%v, want %q status=%d", calls, status, err, tc.want, tc.status)
+			}
+		})
+	}
+}
+
 func TestSinglePartFileStartsWithScheduledPUTAndRetriesOnSibling(t *testing.T) {
 	u, src := aliasPlan(t, []int{1, 0})
 	data := []byte("one part")
