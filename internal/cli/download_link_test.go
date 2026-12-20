@@ -1,0 +1,174 @@
+//go:build go1.25
+
+package cli
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"net/http"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/mydearniko/idoud/internal/protocol"
+)
+
+// Model the wire time of a 10 MiB part, with a much smaller test payload.
+// A blocked Read only wakes when the request (not the whole transfer) ends.
+type pacedDownload struct {
+	ctx     context.Context
+	data    []byte
+	step    time.Duration
+	stallAt int
+	wire    chan struct{}
+}
+
+func (b *pacedDownload) Read(p []byte) (int, error) {
+	if len(b.data) == b.stallAt {
+		<-b.ctx.Done()
+		return 0, b.ctx.Err()
+	}
+	if len(b.data) == 0 {
+		return 0, io.EOF
+	}
+	if b.wire != nil {
+		select {
+		case b.wire <- struct{}{}:
+			defer func() { <-b.wire }()
+		case <-b.ctx.Done():
+			return 0, b.ctx.Err()
+		}
+	}
+	select {
+	case <-b.ctx.Done():
+		return 0, b.ctx.Err()
+	case <-time.After(b.step):
+	}
+	n := copy(p, b.data[:min(256, len(b.data))])
+	b.data = b.data[n:]
+	return n, nil
+}
+
+func TestDownloadSharedLink(t *testing.T) {
+	const part = 64 * 256
+	data := make([]byte, part)
+	_, _ = rand.NewChaCha8([32]byte{17}).Read(data)
+	for _, kbps := range []int64{256, 1000, 5000, 10000, 50000, 100000, 300000, 1000000, 2500000, 5000000, 10000000} {
+		for _, stdout := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%dkbps/stdout=%t", kbps, stdout), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					step := time.Duration((10 << 20) * 8 * int64(time.Second) / (kbps * 1000 * 64))
+					digest, got, err := pacedRange(t.Context(), options{requestTimeout: defaultChunkTimeout, downloadStdout: stdout}, data, step, -1)
+					if err != nil || !bytes.Equal(data, got) || (!stdout && digest != downloadTestRangeDigest(data)) {
+						t.Fatalf("incomplete or corrupt range: %v", err)
+					}
+				})
+			})
+		}
+	}
+}
+
+func TestDownloadProgressDeadlines(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		stallAt  int
+		explicit bool
+		want     time.Duration
+	}{
+		{"no data", 1024, false, 2 * time.Minute},
+		{"partial", 768, false, 2*time.Minute + 40*time.Second},
+		{"waiting for EOF", 0, false, 2*time.Minute + 160*time.Second},
+		{"explicit timeout", -1, true, 2 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				digest, _, err := pacedRange(t.Context(), options{requestTimeout: defaultChunkTimeout, requestTimeoutSet: tc.explicit}, make([]byte, 1024), 40*time.Second, tc.stallAt)
+				if digest != "" || !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != tc.want {
+					t.Fatalf("after %v: digest %q, err %v", time.Since(start), digest, err)
+				}
+			})
+		})
+	}
+}
+
+func TestDownloadTrickle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const size = 10 << 20
+		d := downloader{opts: options{requestTimeout: defaultChunkTimeout}, rangeWorkers: 32}
+		d.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			body := &trickleDownload{ctx: r.Context()}
+			return &http.Response{StatusCode: 206, ContentLength: size, Body: io.NopCloser(body)}, nil
+		})}
+		start := time.Now()
+		digest, err := d.downloadRangeOnce(t.Context(), stdoutRangeBuffer{data: make([]byte, 1024)}, protocol.DownloadMirror{URL: "https://node.example/object"}, protocol.DownloadRange{Size: size, End: size - 1}, size, "", 0)
+		if !errors.Is(err, context.DeadlineExceeded) || digest != "" || time.Since(start) != defaultChunkTimeout {
+			t.Fatalf("trickle held range for %v, digest=%q err=%v", time.Since(start), digest, err)
+		}
+	})
+}
+
+type trickleDownload struct{ ctx context.Context }
+
+func (b *trickleDownload) Read(p []byte) (int, error) {
+	select {
+	case <-b.ctx.Done():
+		return 0, b.ctx.Err()
+	case <-time.After(50 * time.Second):
+		p[0] = 1
+		return 1, nil
+	}
+}
+
+func pacedRange(ctx context.Context, opts options, data []byte, step time.Duration, stallAt int) (string, []byte, error) {
+	size := int64(len(data))
+	client := &http.Client{Timeout: downloadTimeout(opts), Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body := &pacedDownload{ctx: r.Context(), data: data, step: step, stallAt: stallAt}
+		return &http.Response{StatusCode: 206, ContentLength: size, Header: http.Header{"Content-Range": {fmt.Sprintf("bytes 0-%d/%d", size-1, size)}}, Body: io.NopCloser(body)}, nil
+	})}
+	d := downloader{opts: opts, client: client}
+	buf := stdoutRangeBuffer{data: make([]byte, size)}
+	digest, err := d.downloadRangeOnce(ctx, buf, protocol.DownloadMirror{URL: "https://node.example/data"}, protocol.DownloadRange{Size: size, End: size - 1}, size, "", 0)
+	return digest, buf.data, err
+}
+
+func TestDownloadCompetingRanges(t *testing.T) {
+	const parts, part = 8, 64 * 256
+	data := make([]byte, parts*part)
+	_, _ = rand.NewChaCha8([32]byte{34}).Read(data)
+	plan := protocol.DownloadPlan{FileID: "shared", FileName: "shared.bin", Size: int64(len(data)), Mirrors: adaptiveTestMirrors(1, parts)}
+	for i := 0; i < parts; i++ {
+		plan.Ranges = append(plan.Ranges, protocol.DownloadRange{Index: i, Offset: int64(i * part), Size: part, End: int64((i+1)*part - 1)})
+	}
+	for _, kbps := range []int64{256, 1000, 1000000} {
+		t.Run(fmt.Sprintf("%dkbps", kbps), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				wire := make(chan struct{}, 1)
+				step := time.Duration((10 << 20) * 8 * int64(time.Second) / (kbps * 1000 * 64))
+				var gets atomic.Int32
+				d := downloader{opts: options{download: true, downloadStdout: true, requestTimeout: defaultChunkTimeout}, client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if r.URL.Path == "/v1/health" {
+						return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+					}
+					first, last, ok := parseTestRange(r.Header.Get("Range"))
+					if !ok || gets.Add(1) > parts {
+						return nil, errors.New("unexpected range or retry")
+					}
+					body := &pacedDownload{ctx: r.Context(), data: data[first : last+1], step: step, stallAt: -1, wire: wire}
+					return &http.Response{StatusCode: 206, ContentLength: part, Header: http.Header{"Content-Range": {fmt.Sprintf("bytes %d-%d/%d", first, last, len(data))}}, Body: io.NopCloser(body)}, nil
+				})}}
+				var got bytes.Buffer
+				start := time.Now()
+				err := d.downloadPlanToStdout(t.Context(), plan, &got)
+				if err != nil || gets.Load() != parts || !bytes.Equal(data, got.Bytes()) || time.Since(start) != parts*64*step {
+					t.Fatalf("elapsed=%v GETs=%d saved=%d err=%v", time.Since(start), gets.Load(), got.Len(), err)
+				}
+			})
+		})
+	}
+}

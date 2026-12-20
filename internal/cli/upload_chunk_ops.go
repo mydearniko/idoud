@@ -609,14 +609,18 @@ func (u *uploader) uploadPUTWithTimeout(
 	// now so Retry-After never consumes it before request construction/dispatch.
 	slowLink := contentLength > 0 && (uploadBodyLease.writers == 1 || u.opts.uploadBodyConcurrency == 1)
 	parent := ctx
-	var progress *uploadIdleTimer
+	var progress *transferIdleTimer
 	if requestTimeout > 0 {
 		explicit := u.opts.requestTimeoutSet
 		if finalChunk {
 			explicit = u.opts.finalChunkTimeoutSet
 		}
 		var cancel context.CancelFunc
-		ctx, cancel, progress = uploadRequestContext(ctx, requestTimeout, slowLink && !explicit)
+		var progressBudget time.Duration
+		if slowLink && !explicit {
+			progressBudget = 10 * time.Minute
+		}
+		ctx, cancel, progress = transferRequestContext(ctx, requestTimeout, progressBudget)
 		defer cancel()
 	}
 	if (u.ui != nil || progress != nil) && body != nil && body != http.NoBody && contentLength > 0 {
@@ -842,7 +846,7 @@ type transferBodyProgressReader struct {
 	contentLength int64
 	readBytes     int64
 	tracker       *atomic.Int64
-	progress      *uploadIdleTimer
+	progress      *transferIdleTimer
 }
 
 func (r *transferBodyProgressReader) Read(p []byte) (int, error) {

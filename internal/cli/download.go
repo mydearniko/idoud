@@ -38,6 +38,7 @@ type downloader struct {
 	retryMu        sync.Mutex
 	retryAt        time.Time
 	resumeDeadline time.Time
+	rangeWorkers   int // fixed before starting workers, including the stdout buffer cap
 }
 
 // The public download quota is per IP, not per alias. Publish the longest
@@ -892,6 +893,7 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 	}
 
 	workers := d.downloadWorkerCount(plan, pendingRanges)
+	d.rangeWorkers = workers
 	jobs := make(chan protocol.DownloadRange)
 	errCh := make(chan error, 1)
 	ctx, cancel := context.WithCancel(ctx)
@@ -1532,9 +1534,24 @@ func validDownloadETag(tags []string, planETag string) bool {
 	return len(tags) == 0 || len(tags) == 1 && (planETag == "" || strings.TrimSpace(tags[0]) == planETag)
 }
 
-func (d *downloader) downloadRangeOnce(ctx context.Context, out io.WriterAt, mirror protocol.DownloadMirror, r protocol.DownloadRange, planSize int64, planETag string, attempt int) (string, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, d.opts.requestTimeout)
+func (d *downloader) downloadRangeOnce(ctx context.Context, out io.WriterAt, mirror protocol.DownloadMirror, r protocol.DownloadRange, planSize int64, planETag string, attempt int) (digest string, retErr error) {
+	// Sharing a 256 kbit/s link between eight ranges can take 44 minutes
+	// even when all readers make steady progress. Scale only the hard cap,
+	// not the idle time or a user-specified deadline. Never scale by file size.
+	var progressBudget time.Duration
+	if !d.opts.requestTimeoutSet {
+		workers := min(max(d.rangeWorkers, 1), maxAdaptiveDownloadParallel)
+		progressBudget = max(10*time.Minute, time.Duration(workers)*6*time.Minute)
+	}
+	reqCtx, cancel, idle := transferRequestContext(ctx, d.opts.requestTimeout, progressBudget)
 	defer cancel()
+	defer func() {
+		// Only the idle timer cancels a live parent's attempt. Preserve the
+		// timeout classification for retry routing, not a user interruption.
+		if idle != nil && reqCtx.Err() == context.Canceled && ctx.Err() == nil && errors.Is(retErr, context.Canceled) {
+			retErr = context.DeadlineExceeded
+		}
+	}()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, mirror.URL, nil)
 	if err != nil {
 		return "", errors.New("invalid download mirror URL")
@@ -1629,6 +1646,7 @@ func (d *downloader) downloadRangeOnce(ctx context.Context, out io.WriterAt, mir
 		}
 	}
 	attemptBytes := int64(0)
+	var lastProgress int64
 	success := false
 	if d.ui != nil {
 		defer func() {
@@ -1639,6 +1657,13 @@ func (d *downloader) downloadRangeOnce(ctx context.Context, out io.WriterAt, mir
 	}
 	track := func(n int) {
 		attemptBytes += int64(n)
+		// A byte every minute must not occupy a worker for hours. Even
+		// 200 readers at 256 kbit/s share about 19 KiB each per timeout.
+		// Always give a complete body its own window for EOF and trailers.
+		if idle != nil && (attemptBytes-lastProgress >= 256 || attemptBytes == r.Size) {
+			lastProgress = attemptBytes
+			idle.touch()
+		}
 		if d.ui != nil {
 			d.ui.addTransferred(int64(n))
 		}
@@ -2302,8 +2327,10 @@ func safeDownloadFileName(name string) string {
 }
 
 func downloadTimeout(opts options) time.Duration {
-	if opts.requestTimeout > 0 {
+	// Probes and plans have their own context deadlines. A fixed client
+	// timeout would also interrupt a range that is still making progress.
+	if opts.requestTimeoutSet {
 		return opts.requestTimeout
 	}
-	return defaultChunkTimeout
+	return 0
 }

@@ -133,7 +133,10 @@ its existing `--verbose` meaning.
   Upload preparation stops immediately if the server certificate cannot be verified.
   Upload requests normally have two minutes, or 95 seconds for the final
   part. With one writer, continued progress can extend the default deadline
-  by up to ten minutes. Older servers and proxies may time out sooner.
+  by up to ten minutes. Each download range times out after two minutes
+  without another 256 bytes or the end of the body. The total limit is
+  two minutes plus the larger of ten minutes or six minutes per download
+  worker (up to 200 workers). Older servers and proxies may time out sooner.
   `--request-timeout` and `--final-request-timeout` set fixed deadlines.
 - Standard-input and `-z` uploads keep complete retryable chunks in RAM only.
   In automatic mode they start with up to four parts plus one for lookahead.

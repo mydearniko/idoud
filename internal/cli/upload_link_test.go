@@ -274,7 +274,7 @@ func TestUploadSlowBodyHardDeadline(t *testing.T) {
 	// At 64 kbps a full part takes over 20 minutes. Progress must not
 	// extend the request indefinitely beyond the server's 10-minute cap.
 	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel, idle := uploadRequestContext(t.Context(), defaultChunkTimeout, true)
+		ctx, cancel, idle := transferRequestContext(t.Context(), defaultChunkTimeout, 10*time.Minute)
 		defer cancel()
 		start := time.Now()
 		for ctx.Err() == nil && time.Since(start) < 20*time.Minute {
