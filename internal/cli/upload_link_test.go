@@ -45,6 +45,7 @@ func TestUploadSharedLink(t *testing.T) {
 		{"fast-eight-writers", 6_000_000_000, 8, 8},
 		{"160kbps", 160_000, 1, 1},
 		{"mobile-recovery", 1_000_000_000, 4, 32},
+		{"fast-recovery", 6_000_000_000, 16, 96},
 		{"radio-pause", 10_000_000, 1, 1},
 		{"slow-ack", 40_000_000, 1, 1},
 		{"jitter", 1_000_000_000, 4, 32},
@@ -64,6 +65,9 @@ func TestUploadSharedLink(t *testing.T) {
 				size := 16*part - 1
 				if tc.bps >= 1_000_000_000 {
 					size = 256*part - 1
+				}
+				if tc.name == "fast-recovery" {
+					size = 192*part - 1
 				}
 				if tc.name == "low-memory" {
 					size -= part / 2 // leave space for framing in the last slot
@@ -138,6 +142,10 @@ func TestUploadSharedLink(t *testing.T) {
 							n := min(slice, len(buf)-pos)
 							d := time.Duration(defaultChunkSize * 8 * int64(time.Second) / rate / part * int64(n))
 							wire <- struct{}{}
+							if tc.name == "fast-recovery" && attempt == 32 && pos == part/2 {
+								outage = 5 * time.Second
+								time.Sleep(outage)
+							}
 							if tc.name == "radio-pause" && attempt == 4 && pos == part/2 {
 								outage = 12 * time.Second
 								time.Sleep(outage)

@@ -121,7 +121,10 @@ func (w *uploadBodyWindow) release(lease *uploadBodyLease, elapsed time.Duration
 	}
 	w.active--
 	w.notifyLocked()
-	if lease.stream != nil && elapsed > 0 && lease.epoch >= w.resetEpoch && !time.Now().Before(w.recoverAt) {
+	// Keep the writer cooldown, but count fast new writes toward the
+	// confirmation budget so a brief outage cannot starve the reader.
+	if lease.stream != nil && elapsed > 0 && lease.epoch >= w.resetEpoch &&
+		(elapsed < target || !time.Now().Before(w.recoverAt)) {
 		lease.awaitingAck = true
 		w.pending++
 		// Leave a quarter-window of headroom before the reader runs dry.
