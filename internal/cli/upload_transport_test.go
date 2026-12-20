@@ -3,6 +3,8 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -246,4 +248,119 @@ func TestUploadKnownFileStartsFinalChunkInsideInitialConcurrencyWindow(t *testin
 		}
 	}
 	failIf(t, finalCount != 1, "final request count=%d, want 1", finalCount)
+}
+
+func TestUploadKnownFileContinuesOnFreeNode(t *testing.T) {
+	u, src := aliasPlan(t, []int{0, 1})
+	u.opts.chunkSize = 1
+	data := "abcdefghijklmnop"
+	src.readerAt = bytes.NewReader([]byte(data))
+	src.size, src.knownSize = int64(len(data)), true
+	for _, i := range []int64{1, 3, 5, 7, 8, 10, 12, 14} {
+		src.markChunkCommitted(i)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	// The first node cannot acknowledge until all of the second node's
+	// missing parts arrive. A shared FIFO gets stuck behind its third PUT.
+	freeDone := make(chan struct{})
+	var mu sync.Mutex
+	seen := make(map[string]string)
+	var free int
+	u.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body, err := io.ReadAll(r.Body)
+		r.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		mu.Lock()
+		key := r.Header.Get("Content-Range")
+		if _, ok := seen[key]; ok {
+			t.Errorf("duplicate PUT %s", key)
+		}
+		seen[key] = r.URL.Host + ":" + string(body)
+		if r.URL.Host == "b.example" {
+			free++
+			if free == 4 {
+				close(freeDone)
+			}
+		}
+		mu.Unlock()
+		if r.URL.Host == "a.example" {
+			select {
+			case <-freeDone:
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})}
+	requireNoError(t, u.uploadKnownFileChunks(ctx, src, 15, newURLCapture(src)), "upload: %v")
+	for _, i := range []int64{0, 2, 4, 6, 9, 11, 13, 15} {
+		want := []string{"a.example:", "b.example:"}[i%2] + data[i:i+1]
+		if got := seen[buildContentRange(i, i+1)]; got != want {
+			t.Fatalf("chunk %d: got %q, want %q", i, got, want)
+		}
+	}
+	if len(seen) != 8 {
+		t.Fatalf("replayed committed ranges: %v", seen)
+	}
+}
+
+func TestUploadKnownFileCancelStopsAllQueues(t *testing.T) {
+	u, src := aliasPlan(t, []int{0, 1})
+	u.opts.chunkSize = 1
+	src.readerAt = bytes.NewReader([]byte("abcdefgh"))
+	src.size, src.knownSize = 8, true
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	var mu sync.Mutex
+	started := map[string]bool{}
+	u.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		defer r.Body.Close()
+		mu.Lock()
+		started[r.URL.Host] = true
+		if len(started) == 2 {
+			cancel()
+		}
+		mu.Unlock()
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})}
+	err := u.uploadKnownFileChunks(ctx, src, 7, newURLCapture(src))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled upload returned %v", err)
+	}
+}
+
+func TestUploadKnownFileSerialResumeAcrossNodes(t *testing.T) {
+	for _, paced := range []bool{false, true} {
+		u, src := aliasPlan(t, []int{1, 0})
+		u.opts.parallel, u.opts.chunkSize = 1, 1
+		if paced {
+			u.opts.uploadRampRPS, u.opts.uploadRampBurst = 100, 2
+		}
+		src.readerAt = bytes.NewReader([]byte("abcdef"))
+		src.size, src.knownSize = 6, true
+		src.markChunkCommitted(2)
+		var mu sync.Mutex
+		var sent bytes.Buffer
+		u.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			defer r.Body.Close()
+			mu.Lock()
+			defer mu.Unlock()
+			_, err := sent.ReadFrom(r.Body)
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, err
+		})}
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		err := u.uploadKnownFileChunks(ctx, src, 5, newURLCapture(src))
+		if err == nil {
+			// A second pass over an already completed plan must send nothing.
+			err = u.uploadKnownFileChunks(ctx, src, 5, newURLCapture(src))
+		}
+		cancel()
+		if err != nil || sent.String() != "afbde" {
+			t.Fatalf("paced=%t sent=%q err=%v", paced, sent.String(), err)
+		}
+	}
 }

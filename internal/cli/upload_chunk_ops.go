@@ -24,140 +24,153 @@ func (u *uploader) uploadKnownFileChunks(ctx context.Context, src *sourceFile, l
 	return u.uploadKnownChunkSet(ctx, src, lastChunk, true, urls)
 }
 
-type knownUploadChunkJob struct {
-	index int64
-	final bool
+type knownUploadQueue struct {
+	workers int
+	indexes []int64
 }
 
-func knownUploadChunkJobs(src *sourceFile, lastChunk int64, includeFinal bool) []knownUploadChunkJob {
-	if lastChunk < 0 || (!includeFinal && lastChunk == 0) {
+// A seekable file can feed each physical node independently when the client
+// has enough workers for the whole plan. With a smaller limit or global
+// pacing, keep the single queue so the user budget applies across nodes.
+func (u *uploader) knownUploadQueues(src *sourceFile, lastChunk int64, includeFinal bool) []knownUploadQueue {
+	if lastChunk < 0 || lastChunk == 0 && !includeFinal {
 		return nil
 	}
-
-	jobsToUpload := make([]knownUploadChunkJob, 0, lastChunk+1)
-	addJob := func(index int64, final bool) {
-		if index < 0 || src.isChunkCommitted(index) {
+	parallel := u.effectiveUploadParallel()
+	var queues []knownUploadQueue
+	if u.opts.uploadRampRPS == 0 && parallel == u.planMaxParallel && lastChunk >= int64(parallel) {
+		remaining := parallel
+		for _, target := range src.uploadRouteTargets {
+			// The plan lists a node's origins together, canonical first.
+			if target.nodeIndex == len(queues) {
+				if target.maxParallel < 1 || target.maxParallel > remaining {
+					queues = nil
+					break
+				}
+				queues = append(queues, knownUploadQueue{workers: target.maxParallel})
+				remaining -= target.maxParallel
+			}
+		}
+		if remaining != 0 {
+			queues = nil
+		}
+	}
+	if len(queues) < 2 {
+		queues = []knownUploadQueue{{workers: parallel}}
+	}
+	add := func(index int64) {
+		if src.isChunkCommitted(index) {
 			return
 		}
-		jobsToUpload = append(jobsToUpload, knownUploadChunkJob{index: index, final: final})
+		node := 0
+		if len(queues) > 1 {
+			route := scheduledUploadRouteIndex(src, len(src.uploadRouteTargets), index)
+			node = src.uploadRouteTargets[route].nodeIndex
+		}
+		q := &queues[node]
+		if q.indexes == nil {
+			q.indexes = make([]int64, 0, lastChunk/int64(len(queues))+1)
+		}
+		q.indexes = append(q.indexes, index)
 	}
-	// Start the first and final ranges in the initial concurrency window. The
-	// final request tells the node the exact total early and avoids opening one
-	// cold serial connection only after every other provider confirmation.
-	addJob(0, includeFinal && lastChunk == 0)
+	// Keep the first and final ranges at the front of their queues. The
+	// final request tells the node the exact total early.
+	add(0)
 	if includeFinal && lastChunk > 0 {
-		addJob(lastChunk, true)
+		add(lastChunk)
 	}
 	for index := int64(1); index < lastChunk; index++ {
-		addJob(index, false)
+		add(index)
 	}
-	return jobsToUpload
+	return queues
 }
 
 func (u *uploader) uploadKnownChunkSet(ctx context.Context, src *sourceFile, lastChunk int64, includeFinal bool, urls *urlCapture) error {
-	jobsToUpload := knownUploadChunkJobs(src, lastChunk, includeFinal)
-	if len(jobsToUpload) == 0 {
-		return nil
-	}
-
-	workers := u.effectiveUploadParallel()
-	if workers < 1 {
-		workers = 1
-	}
-	if workers > len(jobsToUpload) {
-		workers = len(jobsToUpload)
-	}
-
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	jobs := make(chan knownUploadChunkJob)
-	errCh := make(chan error, 1)
-	rampReady := make(chan struct{})
-	rampConfirmationsNeeded := int64(u.opts.uploadRampBurst / 2)
-	if rampConfirmationsNeeded < 1 {
-		rampConfirmationsNeeded = 1
-	}
-	var rampConfirmations int64
-	var rampReadyOnce sync.Once
-
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	var wg sync.WaitGroup
-	worker := func() {
-		defer wg.Done()
-		for job := range jobs {
-			if err := u.uploadChunkWithRetry(ctx, src, job.index, job.final, urls); err != nil {
-				select {
-				case errCh <- err:
-				default:
+	for _, queue := range u.knownUploadQueues(src, lastChunk, includeFinal) {
+		workers := min(queue.workers, len(queue.indexes))
+		if workers == 0 {
+			continue
+		}
+		var cursor atomic.Int64
+		next := func() (int64, bool) {
+			i := cursor.Add(1) - 1
+			if i >= int64(len(queue.indexes)) {
+				return 0, false
+			}
+			return queue.indexes[i], true
+		}
+		var confirmed atomic.Int64
+		var ready chan struct{}
+		if u.opts.uploadRampRPS > 0 {
+			ready = make(chan struct{})
+			jobs := make(chan int64)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer close(jobs)
+				u.sendPacedChunks(ctx, queue.indexes, jobs, ready)
+			}()
+			next = func() (int64, bool) {
+				index, ok := <-jobs
+				return index, ok
+			}
+		}
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for ctx.Err() == nil {
+					index, ok := next()
+					if !ok {
+						return
+					}
+					if err := u.uploadChunkWithRetry(ctx, src, index, includeFinal && index == lastChunk, urls); err != nil {
+						cancel(err)
+						return
+					}
+					if ready != nil && confirmed.Add(1) == int64(max(1, u.opts.uploadRampBurst/2)) {
+						close(ready)
+					}
 				}
-				cancel()
-				return
-			}
-			if atomic.AddInt64(&rampConfirmations, 1) >= rampConfirmationsNeeded {
-				rampReadyOnce.Do(func() { close(rampReady) })
-			}
+			}()
 		}
 	}
+	wg.Wait()
+	return context.Cause(ctx)
+}
 
-	wg.Add(workers)
-	for i := 0; i < workers; i++ {
-		go worker()
-	}
-
-	var nextRampStart time.Time
-	rampInterval := time.Duration(0)
-	rampConfirmed := false
-	if u.opts.uploadRampRPS > 0 {
-		rampInterval = time.Second / time.Duration(u.opts.uploadRampRPS)
-		if rampInterval < time.Microsecond {
-			rampInterval = time.Microsecond
-		}
-		nextRampStart = time.Now()
-	}
-
-sendLoop:
-	for ordinal, job := range jobsToUpload {
-		if rampInterval > 0 && ordinal >= u.opts.uploadRampBurst {
-			if !rampConfirmed {
+func (u *uploader) sendPacedChunks(ctx context.Context, indexes []int64, jobs chan<- int64, ready <-chan struct{}) {
+	interval := max(time.Microsecond, time.Second/time.Duration(u.opts.uploadRampRPS))
+	var next time.Time
+	for ordinal, index := range indexes {
+		if ordinal >= u.opts.uploadRampBurst {
+			if next.IsZero() {
 				select {
 				case <-ctx.Done():
-					break sendLoop
-				case <-rampReady:
-					rampConfirmed = true
-					nextRampStart = time.Now()
+					return
+				case <-ready:
+					next = time.Now()
 				}
 			}
-			nextRampStart = nextRampStart.Add(rampInterval)
-			wait := time.Until(nextRampStart)
-			if wait > 0 {
+			next = next.Add(interval)
+			if wait := time.Until(next); wait > 0 {
 				timer := time.NewTimer(wait)
 				select {
 				case <-ctx.Done():
-					if !timer.Stop() {
-						select {
-						case <-timer.C:
-						default:
-						}
-					}
-					break sendLoop
+					timer.Stop()
+					return
 				case <-timer.C:
 				}
 			}
 		}
 		select {
 		case <-ctx.Done():
-			break sendLoop
-		case jobs <- job:
+			return
+		case jobs <- index:
 		}
-	}
-	close(jobs)
-	wg.Wait()
-
-	select {
-	case err := <-errCh:
-		return err
-	default:
-		return nil
 	}
 }
 
