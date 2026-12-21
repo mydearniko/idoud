@@ -1201,3 +1201,54 @@ func TestDownloadAdaptiveWorkersReachAdvertisedConcurrency(t *testing.T) {
 		})
 	}
 }
+
+func TestDownloadProbeLeadAndBound(t *testing.T) {
+	const bURL = "https://b.example/file"
+	const aURL = "https://a.example/file"
+	d := &downloader{routes: newRouteCircuitSet()}
+	plan := protocol.DownloadPlan{
+		Mirrors: []protocol.DownloadMirror{
+			{Index: 0, NodeID: "node-b", URL: bURL, SupportsRange: true},
+			{Index: 1, NodeID: "node-a", URL: aURL, SupportsRange: true},
+		},
+		Ranges: []protocol.DownloadRange{
+			{Index: 4, PrimaryMirror: 0},
+			{Index: 7, PrimaryMirror: 1},
+		},
+	}
+	// The B primary is held by a probe, so the A primary must lead the wave.
+	d.routes.probing(bURL, time.Now().Add(time.Minute))
+	wave := []protocol.DownloadRange{plan.Ranges[0], plan.Ranges[1]}
+	if lead := d.downloadProbeLead(plan, wave); lead != 7 {
+		t.Fatalf("downloadProbeLead=%d, want 7", lead)
+	}
+
+	blocked := map[string]chan struct{}{routeOriginKey(bURL): make(chan struct{})}
+	waitBounded := func(name string, call func()) {
+		t.Helper()
+		done := make(chan struct{})
+		go func() {
+			call()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatalf("waitDownloadPrimary did not return (%s)", name)
+		}
+	}
+	// A canceled context releases the wait even with a long deadline.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	waitBounded("canceled context", func() {
+		waitDownloadPrimary(ctx, plan, plan.Ranges[0], blocked, time.Now().Add(time.Hour))
+	})
+	// A short deadline fires even though the probe channel stays stuck.
+	waitBounded("short deadline", func() {
+		until := time.Now().Add(10 * time.Millisecond)
+		waitDownloadPrimary(context.Background(), plan, plan.Ranges[0], blocked, until)
+		if time.Now().Before(until) {
+			t.Error("returned before deadline while probe was pending")
+		}
+	})
+}

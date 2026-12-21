@@ -925,12 +925,24 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 		recovered = make(chan struct{})
 		signalRecovery = sync.OnceFunc(func() { close(recovered) })
 	}
+	var until time.Time
+	lead := -1
+	// Short striped plans: one range starts at once on a responsive node
+	// while the others briefly wait for their primary's health check. The
+	// deadline is shared by the wave so recovery stays bounded.
+	if workers > 1 && len(plan.Ranges) <= 10 && len(probes) > 1 && !stalled {
+		lead = d.downloadProbeLead(plan, pendingRanges[:workers])
+		until = time.Now().Add(25 * time.Millisecond)
+	}
 	var wg sync.WaitGroup
 	wg.Add(workers)
 	for i := 0; i < workers; i++ {
 		go func() {
 			defer wg.Done()
 			for r := range jobs {
+				if !until.IsZero() && r.Index != lead {
+					waitDownloadPrimary(ctx, plan, r, probes, until)
+				}
 				digest, err := d.downloadRangeWithRetry(ctx, out, plan, r, probes)
 				if err == nil && len(pendingRanges) > 1 && r.Size >= 1<<20 {
 					err = startDownloadWriteback(out, r.Offset, r.Size)
@@ -1243,6 +1255,47 @@ func writeResumeCheckpoint(path string, snapshot func() []byte) error {
 		_ = os.Remove(tmp.Name())
 	}
 	return err
+}
+
+// Give other planned nodes a brief chance to finish their existing health
+// checks while one range starts immediately on a responsive node.
+func (d *downloader) downloadProbeLead(plan protocol.DownloadPlan, wave []protocol.DownloadRange) int {
+	now := time.Now()
+	for _, m := range plan.Mirrors {
+		if m.NodeID == "" || m.FailoverPriority != 0 || !d.routes.available(m.URL, now) {
+			continue
+		}
+		for _, r := range wave {
+			if i := r.PrimaryMirror; i >= 0 && i < len(plan.Mirrors) && plan.Mirrors[i].NodeID == m.NodeID {
+				return r.Index
+			}
+		}
+	}
+	return wave[0].Index
+}
+
+func waitDownloadPrimary(ctx context.Context, plan protocol.DownloadPlan, r protocol.DownloadRange, probes map[string]chan struct{}, until time.Time) {
+	if r.PrimaryMirror < 0 || r.PrimaryMirror >= len(plan.Mirrors) || !time.Now().Before(until) {
+		return
+	}
+	m := plan.Mirrors[r.PrimaryMirror]
+	if m.NodeID == "" || m.FailoverPriority != 0 {
+		return
+	}
+	done := probes[routeOriginKey(m.URL)]
+	if done == nil {
+		return
+	}
+	select {
+	case <-done:
+		return
+	default:
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+	case <-time.After(time.Until(until)):
+	}
 }
 
 func (d *downloader) downloadRangeWithRetry(ctx context.Context, out io.WriterAt, plan protocol.DownloadPlan, r protocol.DownloadRange, probes map[string]chan struct{}) (string, error) {
