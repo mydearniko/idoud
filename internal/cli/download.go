@@ -1596,15 +1596,15 @@ func (d *downloader) downloadRangeOnce(ctx context.Context, out io.WriterAt, mir
 	reqCtx, cancel, idle := transferRequestContext(ctx, d.opts.requestTimeout, progressBudget)
 	defer cancel()
 	// An isolated silent GET can use the normal failover path early. A
-	// single byte restores the usual idle budget, even on very slow links.
-	var firstByte *time.Timer
+	// short prefix gets a longer grace period; never replay a large body.
+	var startup *time.Timer
 	if canSwitch != nil {
-		firstByte = time.AfterFunc(30*time.Second, func() {
+		startup = time.AfterFunc(30*time.Second, func() {
 			if canSwitch() {
 				cancel()
 			}
 		})
-		defer firstByte.Stop()
+		defer startup.Stop()
 	}
 	defer func() {
 		// Both inactivity timers can cancel a live parent's attempt. Preserve the
@@ -1715,11 +1715,16 @@ func (d *downloader) downloadRangeOnce(ctx context.Context, out io.WriterAt, mir
 		}()
 	}
 	track := func(n int) {
-		if firstByte != nil && n > 0 {
-			firstByte.Stop()
-			firstByte = nil
-		}
 		attemptBytes += int64(n)
+		if startup != nil && n > 0 {
+			// Only rearm a pending timer, never one already firing. Stop
+			// checking once the prefix exceeds one copy buffer or 1/8 part.
+			if startup.Stop() && attemptBytes <= min(downloadCopySize, r.Size/8) {
+				startup.Reset(time.Minute)
+			} else {
+				startup = nil
+			}
+		}
 		// A byte every minute must not occupy a worker for hours. Even
 		// 200 readers at 256 kbit/s share about 19 KiB each per timeout.
 		// Always give a complete body its own window for EOF and trailers.

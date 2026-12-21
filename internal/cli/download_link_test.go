@@ -26,10 +26,20 @@ type pacedDownload struct {
 	step    time.Duration
 	stallAt int
 	wire    chan struct{}
+	pause   time.Duration
 }
 
 func (b *pacedDownload) Read(p []byte) (int, error) {
 	if len(b.data) == b.stallAt {
+		if b.pause > 0 {
+			select {
+			case <-time.After(b.pause):
+				b.stallAt = -1
+				return b.Read(p)
+			case <-b.ctx.Done():
+				return 0, b.ctx.Err()
+			}
+		}
 		<-b.ctx.Done()
 		return 0, b.ctx.Err()
 	}
@@ -312,7 +322,13 @@ func TestDownloadSilentLastRange(t *testing.T) {
 	}{
 		{"headers", 30 * time.Second, 9},
 		{"body", 30 * time.Second, 9},
-		{"partial", defaultChunkTimeout + time.Millisecond, 9},
+		{"partial", time.Minute + time.Millisecond, 9},
+		{"long prefix", defaultChunkTimeout + 3*time.Millisecond, 9},
+		{"waiting for EOF", defaultChunkTimeout + 16*time.Millisecond, 9},
+		{"slow progress", 16*20*time.Second - 16*time.Millisecond, 8},
+		{"pause after prefix", 59 * time.Second, 8},
+		{"restricted prefix", 70 * time.Second, 8},
+		{"explicit prefix", 65 * time.Second, 8},
 		{"restricted", defaultChunkTimeout, 8},
 		{"explicit", 70 * time.Second, 9},
 		{"two silent", defaultChunkTimeout, 10},
@@ -325,12 +341,14 @@ func TestDownloadSilentLastRange(t *testing.T) {
 					plan.Ranges = append(plan.Ranges, protocol.DownloadRange{Index: i, Offset: int64(i * size), Size: size,
 						End: int64((i+1)*size - 1), PrimaryMirror: i % 2})
 				}
-				if tc.name == "restricted" {
+				if tc.name == "restricted" || tc.name == "restricted prefix" {
 					plan.Ranges[parts-1].MirrorIndexes = []int{1}
 				}
 				d := downloader{opts: options{download: true, downloadStdout: true, parallel: parts, requestTimeout: defaultChunkTimeout}}
 				if tc.name == "explicit" {
 					d.opts.requestTimeout, d.opts.requestTimeoutSet = tc.wait, true
+				} else if tc.name == "explicit prefix" {
+					d.opts.requestTimeout, d.opts.requestTimeoutSet = 70*time.Second, true
 				}
 				var seen [parts]atomic.Int32
 				d.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -352,6 +370,14 @@ func TestDownloadSilentLastRange(t *testing.T) {
 							time.Sleep(tc.wait)
 						case "partial":
 							body.stallAt = size - 256
+						case "pause after prefix", "restricted prefix", "explicit prefix":
+							body.stallAt, body.pause = size-256, tc.wait
+						case "long prefix":
+							body.stallAt = size - 3*256
+						case "waiting for EOF":
+							body.stallAt = 0
+						case "slow progress":
+							body.step = 20 * time.Second
 						default:
 							body.stallAt = size
 						}
