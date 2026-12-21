@@ -59,6 +59,32 @@ func TestStreamBufferPoolAllocatesLazilyAndShrinks(t *testing.T) {
 	}
 }
 
+func TestStreamBufferPoolShrinksWhileProducerPaused(t *testing.T) {
+	pool := newStreamBufferPool(1024, 8, 8)
+	var bufs [][]byte
+	for range 8 {
+		buf, err := pool.acquire(t.Context())
+		requireNoError(t, err, "acquire")
+		bufs = append(bufs, buf)
+	}
+	for _, buf := range bufs[1:] {
+		pool.release(buf)
+	}
+	pool.setTarget(2)
+	if _, allocated := pool.stats(); allocated != 2 || len(pool.free) != 1 {
+		t.Fatalf("paused producer retained %d buffers (%d idle)", allocated, len(pool.free))
+	}
+	bufs[0][0] = 1
+	next, err := pool.acquire(t.Context())
+	requireNoError(t, err, "resume")
+	next[0] = 2
+	if bufs[0][0] != 1 {
+		t.Fatal("resuming overwrote an in-flight request")
+	}
+	pool.release(bufs[0])
+	pool.release(next)
+}
+
 func TestStreamBufferPoolSlowProducerReusesReleasedBodies(t *testing.T) {
 	pool := newStreamBufferPool(1024, 16, 8)
 	// Hold the pending part until the next read proves it isn't final.

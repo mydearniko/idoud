@@ -79,23 +79,20 @@ func (p *streamBufferPool) release(buf []byte) {
 		return
 	}
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.allocated > p.target {
 		p.allocated--
-		p.mu.Unlock()
 		return
 	}
-	p.mu.Unlock()
 
 	select {
 	case p.free <- buf:
 	default:
 		// A full free queue can only happen during cancellation or duplicate
 		// cleanup. Drop the buffer and keep accounting internally consistent.
-		p.mu.Lock()
 		if p.allocated > 0 {
 			p.allocated--
 		}
-		p.mu.Unlock()
 	}
 }
 
@@ -119,6 +116,17 @@ func (p *streamBufferPool) setTarget(target int) {
 		}
 	}
 	p.target = target
+	// Drop idle bodies now, even if the producer has stopped reading.
+	// In-flight bodies retire on release. Never wait for the reader.
+	for p.allocated > target {
+		select {
+		case <-p.free:
+			p.allocated--
+		default:
+			p.mu.Unlock()
+			return
+		}
+	}
 	p.mu.Unlock()
 }
 
