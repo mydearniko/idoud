@@ -980,7 +980,11 @@ func (u *uploader) tryRecoverFinalization(ctx context.Context, urls *urlCapture,
 	if strings.TrimSpace(publicURL) == "" {
 		return false, nil
 	}
-	return u.waitForReadyAttempt(ctx, publicURL, wait)
+	ready, err := u.pollFinalization(ctx, publicURL, wait, status == http.StatusTooManyRequests)
+	if ready {
+		urls.recovered.Store(true)
+	}
+	return ready, err
 }
 
 func retryBackoff(attempt int) time.Duration {

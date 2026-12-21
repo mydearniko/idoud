@@ -364,6 +364,17 @@ func (u *uploader) retryChunkUpload(
 
 	var lastErr error
 	var lastStatus int
+	recoverFinal := func(wait time.Duration) (bool, error) {
+		ready, err := u.tryRecoverFinalization(ctx, urls, lastStatus, lastErr, wait)
+		if ready {
+			success = true
+			return true, nil
+		}
+		if isContextErr(err) {
+			return true, err
+		}
+		return false, nil
+	}
 
 	// Connection-level errors (status == 0: TLS timeout, dial failure, etc.)
 	// get extended retries with longer backoff to survive transient network
@@ -386,12 +397,11 @@ func (u *uploader) retryChunkUpload(
 		lastErr = err
 		lastStatus = status
 
-		if finalChunk {
-			if ready, waitErr := u.tryRecoverFinalization(ctx, urls, status, err, u.opts.finalizeRecover); waitErr == nil && ready {
-				success = true
-				return nil
-			} else if waitErr != nil && isContextErr(waitErr) {
-				return waitErr
+		// A rate-limited final PUT may have been rejected before storage.
+		// Honor the retry delay before contacting the master as well.
+		if finalChunk && status != http.StatusTooManyRequests {
+			if stop, err := recoverFinal(u.opts.finalizeRecover); stop {
+				return err
 			}
 		}
 
@@ -429,14 +439,16 @@ func (u *uploader) retryChunkUpload(
 		if sleepErr != nil {
 			return sleepErr
 		}
+		if finalChunk && status == http.StatusTooManyRequests {
+			if stop, err := recoverFinal(u.opts.finalizeRecover); stop {
+				return err
+			}
+		}
 	}
 
-	if finalChunk {
-		if ready, waitErr := u.tryRecoverFinalization(ctx, urls, lastStatus, lastErr, u.opts.finalizeTimeout); waitErr == nil && ready {
-			success = true
-			return nil
-		} else if waitErr != nil && isContextErr(waitErr) {
-			return waitErr
+	if finalChunk && lastStatus != http.StatusTooManyRequests {
+		if stop, err := recoverFinal(u.opts.finalizeTimeout); stop {
+			return err
 		}
 	}
 
@@ -1110,6 +1122,7 @@ func (u *uploader) waitForReady(ctx context.Context, publicURL string, timeout t
 type finalizationProbeResult struct {
 	ready         bool
 	failed        bool
+	missing       bool
 	finalURL      string
 	retryAfter    time.Duration
 	retryAfterSet bool
@@ -1133,6 +1146,10 @@ func (u *uploader) finalizationRetryAfter(target uploadRouteTarget, resp *http.R
 }
 
 func (u *uploader) waitForReadyAttempt(ctx context.Context, publicURL string, timeout time.Duration) (bool, error) {
+	return u.pollFinalization(ctx, publicURL, timeout, false)
+}
+
+func (u *uploader) pollFinalization(ctx context.Context, publicURL string, timeout time.Duration, afterRateLimit bool) (bool, error) {
 	publicURL = strings.TrimSpace(publicURL)
 	if publicURL == "" || timeout <= 0 {
 		return false, nil
@@ -1161,6 +1178,10 @@ func (u *uploader) waitForReadyAttempt(ctx context.Context, publicURL string, ti
 			if finalizeWait > defaultMetadataWaitMax {
 				finalizeWait = defaultMetadataWaitMax
 			}
+			// Don't long-poll for a part that only this client can resend.
+			if afterRateLimit && polls == 1 {
+				finalizeWait = time.Millisecond
+			}
 			var err error
 			probe, err = u.requestFinalizeUpload(waitCtx, fileID, finalizeWait)
 			if err != nil {
@@ -1175,6 +1196,9 @@ func (u *uploader) waitForReadyAttempt(ctx context.Context, publicURL string, ti
 			}
 			if probe.failed {
 				return false, errors.New("server marked upload as failed")
+			}
+			if afterRateLimit && probe.missing && !probe.retryAfterSet {
+				return false, nil
 			}
 			if u.opts.debug && polls%5 == 0 {
 				stderrLogf("finalize_poll file=%s polls=%d elapsed=%s waiting_for=finalize_api", fileID, polls, time.Since(pollStart))
@@ -1261,6 +1285,7 @@ func (u *uploader) requestFinalizeUpload(ctx context.Context, fileID string, wai
 	responseAt := time.Now()
 	if statusMayStillFinalize(resp.StatusCode) {
 		result.retryAfter, result.retryAfterSet = u.finalizationRetryAfter(target, resp, responseAt)
+		result.missing = resp.StatusCode == http.StatusConflict
 	}
 	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes+1))
 

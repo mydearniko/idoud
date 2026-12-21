@@ -140,3 +140,71 @@ func TestRequestFinalizeUploadHeaderless429UsesConservativeCooldown(t *testing.T
 		t.Fatalf("headerless 429 shared cooldown=%s, want approximately 1s", remaining)
 	}
 }
+
+func TestFinalChunkRateLimitDefersFinalizeProbe(t *testing.T) {
+	const publicURL = "https://idoud.cc/AbC123/file.bin"
+	for _, tc := range []struct {
+		name       string
+		probeCodes []int
+		wantProbes int
+		wantTries  int
+	}{
+		{"bare 409 stops after one probe", []int{http.StatusConflict}, 1, 2},
+		{"200 ready stops after one probe", []int{http.StatusOK}, 1, 1},
+		{"202 then 200 probes twice", []int{http.StatusAccepted, http.StatusOK}, 2, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var probeTimes []time.Time
+			var waitValues []string
+			tries := 0
+			start := time.Now()
+
+			u := newFinalizeTestUploader(func(req *http.Request) (*http.Response, error) {
+				if req.Method != http.MethodPost || req.URL.Path != "/v1/uploads/AbC123/finalize" {
+					t.Fatalf("unexpected finalize request %s %s", req.Method, req.URL.Path)
+				}
+				mu.Lock()
+				probeTimes = append(probeTimes, time.Now())
+				waitValues = append(waitValues, req.URL.Query().Get("wait_ms"))
+				n := len(probeTimes)
+				mu.Unlock()
+
+				code := http.StatusOK
+				if n <= len(tc.probeCodes) {
+					code = tc.probeCodes[n-1]
+				}
+				return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(publicURL))}, nil
+			})
+			u.opts.resumeTimeout = 3 * time.Second
+			u.opts.finalizeRecover = time.Second
+			u.opts.finalizeTimeout = time.Second
+			u.opts.finalizePollInterval = time.Millisecond
+
+			urls := &urlCapture{}
+			urls.set(publicURL)
+			err := u.retryChunkUpload(context.Background(), 36, 4, true, urls, "stream-unknown", func(_ context.Context, attempt int) (string, int, error) {
+				mu.Lock()
+				tries++
+				mu.Unlock()
+				if attempt == 0 {
+					return "", http.StatusTooManyRequests, &requestError{
+						status:        http.StatusTooManyRequests,
+						retryAfterSet: true,
+						retryAfter:    40 * time.Millisecond,
+					}
+				}
+				return "", http.StatusOK, nil
+			})
+			requireNoError(t, err, "retryChunkUpload error = %v")
+
+			mu.Lock()
+			defer mu.Unlock()
+			failIf(t, len(probeTimes) == 0, "no finalize probe observed")
+			failIf(t, probeTimes[0].Sub(start) < 40*time.Millisecond, "first finalize probe at %s, want no finalize before 40ms", probeTimes[0].Sub(start))
+			failIf(t, waitValues[0] != "1", "first finalize wait_ms=%q, want 1", waitValues[0])
+			failIf(t, len(probeTimes) != tc.wantProbes, "finalize probes=%d, want %d", len(probeTimes), tc.wantProbes)
+			failIf(t, tries != tc.wantTries, "upload attempts=%d, want %d", tries, tc.wantTries)
+		})
+	}
+}

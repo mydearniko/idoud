@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -186,8 +187,16 @@ type uploadRouteTarget struct {
 }
 
 type urlCapture struct {
-	mu  sync.Mutex
-	val string
+	mu        sync.Mutex
+	val       string
+	recovered atomic.Bool
+}
+
+func (urls *urlCapture) finalize(ctx context.Context, u *uploader, finalURL string) error {
+	if urls.recovered.Load() {
+		return nil
+	}
+	return u.finalizeIfNeeded(ctx, finalURL)
 }
 
 func (u *urlCapture) set(v string) {

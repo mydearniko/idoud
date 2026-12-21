@@ -543,7 +543,7 @@ func (u *uploader) upload(ctx context.Context, src *sourceFile) (finalURL string
 			return "", err
 		}
 		finalURL := urls.get()
-		if err := u.finalizeIfNeeded(ctx, finalURL); err != nil {
+		if err := urls.finalize(ctx, u, finalURL); err != nil {
 			return "", err
 		}
 		return finalURL, nil
@@ -569,7 +569,7 @@ func (u *uploader) upload(ctx context.Context, src *sourceFile) (finalURL string
 	finalURL = urls.get()
 	if proof.publicURL != "" && proof.publicURL == finalURL {
 		strictMarkReady()
-	} else if err := u.finalizeIfNeeded(ctx, finalURL); err != nil {
+	} else if err := urls.finalize(ctx, u, finalURL); err != nil {
 		return "", err
 	}
 	u.logf("upload complete url=%s", finalURL)

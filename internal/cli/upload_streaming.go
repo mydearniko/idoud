@@ -182,7 +182,7 @@ func (u *uploader) uploadEmptyStream(ctx context.Context, src *sourceFile, urls 
 		return "", err
 	}
 	finalURL := urls.get()
-	if err := u.finalizeIfNeeded(ctx, finalURL); err != nil {
+	if err := urls.finalize(ctx, u, finalURL); err != nil {
 		return "", err
 	}
 	return finalURL, nil
@@ -310,7 +310,7 @@ readLoop:
 		return "", err
 	}
 	finalURL := d.urls.get()
-	if err := u.finalizeIfNeeded(d.ctx, finalURL); err != nil {
+	if err := d.urls.finalize(d.ctx, u, finalURL); err != nil {
 		return "", err
 	}
 	u.logf("upload(stream) complete url=%s", finalURL)
@@ -660,7 +660,7 @@ drainLoop:
 	}
 
 	finalURL := d.urls.get()
-	if err := u.finalizeIfNeeded(d.ctx, finalURL); err != nil {
+	if err := d.urls.finalize(d.ctx, u, finalURL); err != nil {
 		return "", err
 	}
 	u.logf("upload(stream-unknown) complete url=%s", finalURL)
