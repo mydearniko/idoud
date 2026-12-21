@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -96,6 +97,25 @@ func fetchPlanFromHandler(t *testing.T, handler http.HandlerFunc) (protocol.Down
 	t.Cleanup(srv.Close)
 	d := &downloader{opts: options{requestTimeout: 5 * time.Second}, client: srv.Client()}
 	return d.fetchDownloadPlan(context.Background(), downloadRef{planURL: srv.URL})
+}
+
+func TestFetchDownloadPlanImplicitMirrorsPreservesRouting(t *testing.T) {
+	plan, err := fetchPlanFromHandler(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Idoud-Implicit-Mirrors") != "1" {
+			w.WriteHeader(http.StatusNotAcceptable)
+			return
+		}
+		_, _ = w.Write([]byte(`{"size":2,"mirrors":[{"index":0,"url":"https://a.example","supportsRange":true},{"index":1,"url":"https://b.example","supportsRange":true}],"ranges":[{"primaryMirror":1},{"mirrorIndexes":[1]}]}`))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := eligibleDownloadMirrors(plan, plan.Ranges[0]); !slices.Equal(got, []int{1, 0}) {
+		t.Fatalf("implicit primary and fallback: %v", got)
+	}
+	if got := eligibleDownloadMirrors(plan, plan.Ranges[1]); !slices.Equal(got, []int{1}) {
+		t.Fatalf("restricted mirrors: %v", got)
+	}
 }
 
 func TestFetchDownloadPlanAcceptsBoundedLargePlan(t *testing.T) {

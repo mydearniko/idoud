@@ -620,6 +620,7 @@ func (d *downloader) fetchDownloadPlan(ctx context.Context, ref downloadRef) (pr
 		return protocol.DownloadPlan{}, fmt.Errorf("build download plan request: %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("X-Idoud-Implicit-Mirrors", "1")
 	req.Header.Set(headerCacheControl, cacheControlNoStoreNoCache)
 	if d.opts.password != "" {
 		req.Header.Set(headerDownloadPassword, d.opts.password)
