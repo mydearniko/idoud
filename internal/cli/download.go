@@ -63,6 +63,18 @@ func (d *downloader) observeDownloadRetry(resp *http.Response) {
 	}
 }
 
+// Only retries are bounded: an uninterrupted download may take longer
+// than the resume window, including the first GET of a later range.
+func (d *downloader) retryFits(delay time.Duration) bool {
+	if d.resumeDeadline.IsZero() {
+		return true
+	}
+	d.retryMu.Lock()
+	until := d.retryAt
+	d.retryMu.Unlock()
+	return until.Before(d.resumeDeadline) && delay < time.Until(d.resumeDeadline)
+}
+
 func (d *downloader) waitDownloadRetry(ctx context.Context) error {
 	for {
 		d.retryMu.Lock()
@@ -507,6 +519,9 @@ func (d *downloader) download(ctx context.Context, raw string) (output string, r
 	stats := &downloadPhaseStats{}
 	defer stats.log(d.opts)
 	for {
+		if lastErr != nil && !d.retryFits(0) {
+			return "", fmt.Errorf("download resume timeout: %w", lastErr)
+		}
 		if d.ui != nil {
 			d.ui.setPhase(transferPhasePlanning)
 		}
@@ -549,24 +564,19 @@ func (d *downloader) download(ctx context.Context, raw string) (output string, r
 		if permanentDownloadError(planErr) || (ctx != nil && ctx.Err() != nil) {
 			return "", planErr
 		}
-		if d.opts.resumeTimeout > 0 && time.Since(startedAt) >= d.opts.resumeTimeout {
+		// Wait once for both backoff and the shared quota, then recheck
+		// the deadline at loop entry in case the timer fired late.
+		d.retryMu.Lock()
+		delay := max(10*time.Second, time.Until(d.retryAt))
+		d.retryMu.Unlock()
+		if !d.resumeDeadline.IsZero() && delay >= time.Until(d.resumeDeadline) {
 			return "", fmt.Errorf("download resume timeout: %w", lastErr)
 		}
 		if d.opts.verbose {
-			stderrLogf("download interrupted; refreshing plan and resuming in 10s: %v", lastErr)
+			stderrLogf("download interrupted; refreshing plan and resuming in %s: %v", delay, lastErr)
 		}
 		if d.ui != nil {
 			d.ui.retried()
-		}
-		delay := 10 * time.Second
-		if d.opts.resumeTimeout > 0 {
-			remaining := d.opts.resumeTimeout - time.Since(startedAt)
-			if remaining <= 0 {
-				return "", fmt.Errorf("download resume timeout: %w", lastErr)
-			}
-			if remaining < delay {
-				delay = remaining
-			}
 		}
 		if err := sleepContext(ctx, delay); err != nil {
 			return "", err
@@ -1232,6 +1242,9 @@ func (d *downloader) downloadRangeWithRetry(ctx context.Context, out io.WriterAt
 			if err := d.waitDownloadRetry(ctx); err != nil {
 				return "", err
 			}
+			if lastErr != nil && !d.retryFits(0) {
+				return "", fmt.Errorf("range %d resume timeout: %w", r.Index, lastErr)
+			}
 			version := d.downloadRoutes.slotVersion()
 			// Sample pending probes before route eligibility. A completed probe
 			// publishes its circuit result before closing its channel.
@@ -1335,6 +1348,9 @@ func (d *downloader) downloadRangeWithRetry(ctx context.Context, out io.WriterAt
 			break
 		}
 		delay := retryBackoff(attempt + 1)
+		if !d.retryFits(delay) {
+			break
+		}
 		if d.opts.verbose {
 			stderrLogf("download range retry index=%d attempt=%d/%d delay=%s err=%v", r.Index, attempt+1, d.opts.retries, delay, lastErr)
 		}

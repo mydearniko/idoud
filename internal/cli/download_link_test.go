@@ -97,6 +97,61 @@ func TestDownloadProgressDeadlines(t *testing.T) {
 	}
 }
 
+func TestDownloadPlanResumeWindow(t *testing.T) {
+	for _, tc := range []struct {
+		window time.Duration
+		after  string
+		calls  int
+		wait   time.Duration
+	}{
+		{time.Second, "", 1, 0},
+		{10 * time.Second, "", 1, 0},
+		{11 * time.Second, "60", 1, 0},
+		{13 * time.Second, "12", 2, 12 * time.Second},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			calls := 0
+			d := downloader{opts: options{requestTimeout: time.Second, resumeTimeout: tc.window}}
+			d.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				calls++
+				return &http.Response{StatusCode: 503, Header: http.Header{"Retry-After": {tc.after}}, Body: http.NoBody}, nil
+			})}
+			start := time.Now()
+			_, err := d.download(t.Context(), "https://node.example/AbC123/file.bin")
+			var status *downloadStatusError
+			if !errors.As(err, &status) || status.status != 503 || calls != tc.calls || time.Since(start) != tc.wait {
+				t.Errorf("window %s: %d calls after %s: %v", tc.window, calls, time.Since(start), err)
+			}
+		})
+	}
+}
+
+func TestDownloadRangeResumeWindow(t *testing.T) {
+	for _, latency := range []time.Duration{0, time.Second} {
+		synctest.Test(t, func(t *testing.T) {
+			d := downloader{opts: options{requestTimeout: 2 * time.Second, retries: 2}, resumeDeadline: time.Now().Add(time.Millisecond)}
+			calls := 0
+			d.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				calls++
+				time.Sleep(latency)
+				return &http.Response{StatusCode: 502, Body: http.NoBody}, nil
+			})}
+			mirrors := []protocol.DownloadMirror{{URL: "https://a.example/file", SupportsRange: true, MaxParallel: 1}}
+			r := protocol.DownloadRange{End: 2, Size: 3, MirrorIndexes: []int{0}}
+			if latency > 0 {
+				mirrors = append(mirrors, protocol.DownloadMirror{Index: 1, URL: "https://b.example/file", SupportsRange: true, MaxParallel: 1})
+				r.MirrorIndexes = append(r.MirrorIndexes, 1)
+			}
+			start := time.Now()
+			_, err := d.downloadRangeWithRetry(t.Context(), nil, downloadRoutingPlan(mirrors, nil), r, nil)
+			var status *downloadStatusError
+			if !errors.As(err, &status) || status.status != 502 || calls != 1 || time.Since(start) != latency {
+				t.Errorf("%d calls after %s: %v", calls, time.Since(start), err)
+			}
+		})
+	}
+}
+
 func TestDownloadStalledErrorBody(t *testing.T) {
 	for _, major := range []int{1, 2} {
 		t.Run(fmt.Sprintf("HTTP%d", major), func(t *testing.T) {
@@ -233,6 +288,8 @@ func TestDownloadCompetingRanges(t *testing.T) {
 					body := &pacedDownload{ctx: r.Context(), data: data[first : last+1], step: step, stallAt: -1, wire: wire}
 					return &http.Response{StatusCode: 206, ContentLength: part, Header: http.Header{"Content-Range": {fmt.Sprintf("bytes %d-%d/%d", first, last, len(data))}}, Body: io.NopCloser(body)}, nil
 				})}}
+				// A healthy transfer must keep starting fresh ranges beyond -R.
+				d.resumeDeadline = time.Now().Add(time.Millisecond)
 				var got bytes.Buffer
 				start := time.Now()
 				err := d.downloadPlanToStdout(t.Context(), plan, &got)
