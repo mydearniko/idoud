@@ -107,6 +107,38 @@ func TestStreamBufferPoolSlowProducerReusesReleasedBodies(t *testing.T) {
 	}
 }
 
+func TestStreamBufferPoolReusesBurstBeforeGrowingAgain(t *testing.T) {
+	pool := newStreamBufferPool(1024, 33, 33)
+	take := func() []byte {
+		buf, err := pool.acquire(t.Context())
+		requireNoError(t, err, "acquire")
+		return buf
+	}
+	pending := take()
+	pending[0] = 1
+	var burst [][]byte
+	for range 5 {
+		burst = append(burst, take())
+	}
+	for _, buf := range burst {
+		pool.release(buf)
+	}
+	for range 64 {
+		buf := take()
+		buf[0] = 0
+		pool.release(buf)
+	}
+	if _, allocated := pool.stats(); allocated > 6 {
+		t.Fatalf("slow tail grew the pool to %d buffers", allocated)
+	}
+	for range 32 {
+		take()[0] = 0
+	}
+	if pending[0] != 1 {
+		t.Fatal("second burst overwrote an in-flight part")
+	}
+}
+
 func TestAdaptiveStreamControllerRampsAndBacksOff(t *testing.T) {
 	u := &uploader{opts: options{
 		parallel:     384,

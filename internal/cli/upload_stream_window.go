@@ -48,10 +48,11 @@ func (p *streamBufferPool) acquire(ctx context.Context) ([]byte, error) {
 	}
 	for {
 		p.mu.Lock()
-		// Reuse returned bodies while the producer fits the initial
-		// single-writer window. Once it outpaces that window, grow ahead
-		// of demand so allocations don't stall a burst of parallel PUTs.
-		if p.allocated < p.target && (p.allocated > 4 || len(p.free) == 0) {
+		// Grow ahead of parallel PUTs only while the spare queue is low.
+		// A brief burst must not force a slow producer up to the RAM limit.
+		const reserve = 4
+		idle := len(p.free)
+		if p.allocated < p.target && (idle == 0 || p.allocated > reserve && idle < reserve) {
 			p.allocated++
 			p.mu.Unlock()
 			return make([]byte, p.chunkSize), nil
