@@ -252,8 +252,8 @@ type archivePrefetchPolicy struct {
 	maxFileBytes int64
 }
 
-// automaticArchivePrefetchPolicy spends only a bounded fraction of current
-// memory headroom. Each reader contributes one slot capped at maxFileBytes.
+// automaticArchivePrefetchPolicy limits concurrent reads based on memory headroom.
+// maxFileBytes controls eligibility; only the first buffer is read ahead.
 func automaticArchivePrefetchPolicy(available int64, gomaxprocs int) archivePrefetchPolicy {
 	if gomaxprocs < 1 {
 		gomaxprocs = 1
@@ -430,11 +430,15 @@ func writeArchiveFileDirect(ctx context.Context, tarWriter *tar.Writer, filePath
 	if err != nil {
 		return err
 	}
+	return writeArchiveRest(ctx, tarWriter, file, expected, expected.Size(), copyBuffer)
+}
+
+func writeArchiveRest(ctx context.Context, tarWriter *tar.Writer, file *os.File, expected fs.FileInfo, remaining int64, copyBuffer []byte) error {
 	written, copyErr := io.CopyBuffer(tarWriter, &contextReader{
 		ctx:    ctx,
-		reader: io.LimitReader(file, expected.Size()),
+		reader: io.LimitReader(file, remaining),
 	}, copyBuffer)
-	if copyErr == nil && written != expected.Size() {
+	if copyErr == nil && written != remaining {
 		copyErr = io.ErrUnexpectedEOF
 	}
 	return finishArchiveFile(file, expected, copyErr)

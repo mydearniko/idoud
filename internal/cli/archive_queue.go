@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"sync"
 )
@@ -15,6 +16,7 @@ import (
 type archiveSlot struct {
 	data  []byte
 	ready chan error
+	file  *os.File // positioned after data when the file extends past the prefix
 }
 
 type archiveOrderedEntry struct {
@@ -44,8 +46,10 @@ func writeTarPathsPrefetched(ctx context.Context, tarWriter *tar.Writer, paths [
 		entries: make(chan archiveOrderedEntry, policy.workers*4),
 	}
 	var wg sync.WaitGroup
-	for range policy.workers {
-		q.free <- &archiveSlot{ready: make(chan error, 1)}
+	slots := make([]archiveSlot, policy.workers)
+	for i := range slots {
+		slots[i].ready = make(chan error, 1)
+		q.free <- &slots[i]
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -69,6 +73,12 @@ func writeTarPathsPrefetched(ctx context.Context, tarWriter *tar.Writer, paths [
 	defer func() {
 		cancel()
 		wg.Wait()
+		// A failed writer may leave open files in queued or unfinished slots.
+		for i := range slots {
+			if file := slots[i].file; file != nil {
+				_ = file.Close()
+			}
+		}
 	}()
 
 	var copyBuffer []byte
@@ -101,6 +111,13 @@ func writeTarPathsPrefetched(ctx context.Context, tarWriter *tar.Writer, paths [
 		}
 		if _, err := tarWriter.Write(entry.slot.data); err != nil {
 			return fmt.Errorf("write prefetched %q while archiving: %w", entry.filePath, err)
+		}
+		if file := entry.slot.file; file != nil {
+			entry.slot.file = nil
+			remaining := entry.regular.Size() - int64(len(entry.slot.data))
+			if err := writeArchiveRest(ctx, tarWriter, file, entry.regular, remaining, entry.slot.data); err != nil {
+				return err
+			}
 		}
 		q.free <- entry.slot
 	}
@@ -149,12 +166,17 @@ func (s *archiveSlot) read(name string, expected fs.FileInfo, limit int64) error
 	if err != nil {
 		return err
 	}
-	size := expected.Size()
+	limit = min(limit, archiveCopyBufferSize)
+	size := min(expected.Size(), limit)
 	if capacity := int64(cap(s.data)); capacity < size {
 		s.data = make([]byte, size, min(limit, max(size, 2*capacity)))
 	} else {
 		s.data = s.data[:size]
 	}
 	_, readErr := io.ReadFull(file, s.data)
+	if readErr == nil && size < expected.Size() {
+		s.file = file
+		return nil
+	}
 	return finishArchiveFile(file, expected, readErr)
 }

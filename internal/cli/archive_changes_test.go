@@ -3,6 +3,7 @@ package cli
 import (
 	"archive/tar"
 	"bytes"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -105,6 +106,34 @@ func TestArchiveGrowthDuringDirectCopy(t *testing.T) {
 	err = writeArchiveFileDirect(t.Context(), w, name, info, make([]byte, 4))
 	if !sink.grew || err == nil || !strings.Contains(err.Error(), "changed while archiving") {
 		t.Fatalf("append during copy: grew=%t err=%v", sink.grew, err)
+	}
+}
+
+type truncateAfterPrefix struct {
+	name string
+}
+
+func (w *truncateAfterPrefix) Write(p []byte) (int, error) {
+	if w.name != "" && len(p) >= archiveCopyBufferSize {
+		if err := os.Truncate(w.name, archiveCopyBufferSize); err != nil {
+			return 0, err
+		}
+		w.name = ""
+	}
+	return len(p), nil
+}
+
+func TestArchiveTruncatedAfterPrefetch(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "data")
+	requireNoError(t, os.WriteFile(name, nil, 0600), "fixture: %v")
+	requireNoError(t, os.Truncate(name, 2*archiveCopyBufferSize), "size: %v")
+	paths, err := prepareArchivePaths([]string{name})
+	requireNoError(t, err, "prepare: %v")
+	sink := &truncateAfterPrefix{name: name}
+	policy := archivePrefetchPolicy{workers: 1, maxFileBytes: 2 * archiveCopyBufferSize}
+	err = writeTarPathsPrefetched(t.Context(), tar.NewWriter(sink), paths, policy)
+	if sink.name != "" || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("truncation after prefix: triggered=%t err=%v", sink.name == "", err)
 	}
 }
 
