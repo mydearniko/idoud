@@ -417,6 +417,8 @@ type downloadResumeState struct {
 	ETag      string            `json:"etag,omitempty"`
 	Completed map[string]bool   `json:"completed,omitempty"`
 	Digests   map[string]string `json:"digests,omitempty"`
+
+	PendingAtStart int `json:"pendingAtStart,omitempty"`
 }
 
 // downloadStatusError is the public classification of a non-success mirror or
@@ -876,6 +878,10 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 	if err := out.Truncate(plan.Size); err != nil {
 		return fmt.Errorf("size output: %w", err)
 	}
+	// An interrupted attempt that saved no new range may have spread a
+	// slow link too thin. This hint never authorizes reuse of any bytes.
+	stalled := canResume && state.PendingAtStart == len(pendingRanges)
+	state.PendingAtStart = len(pendingRanges)
 	checkpointStarted := time.Now()
 	if err := saveDownloadResumeState(statePath, state); err != nil {
 		return fmt.Errorf("save download checkpoint: %w", err)
@@ -911,6 +917,14 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 	defer cancel()
 
 	commits := downloadCheckpointQueue{checkpoint: &checkpoint, path: statePath, stats: d.phaseStats}
+	// Two 10 MiB ranges fit in the two-second grace at 100 Mbit/s.
+	const recoveryWidth = 2
+	var recovered chan struct{}
+	var signalRecovery func()
+	if stalled && !d.opts.parallelExplicit && workers > recoveryWidth {
+		recovered = make(chan struct{})
+		signalRecovery = sync.OnceFunc(func() { close(recovered) })
+	}
 	var wg sync.WaitGroup
 	wg.Add(workers)
 	for i := 0; i < workers; i++ {
@@ -938,12 +952,24 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 					}
 					return
 				}
+				if signalRecovery != nil {
+					signalRecovery()
+				}
 			}
 		}()
 	}
 
 sendJobs:
-	for _, r := range pendingRanges {
+	for i, r := range pendingRanges {
+		if i == recoveryWidth && recovered != nil {
+			// Don't strand the other mirrors behind a single stalled origin.
+			select {
+			case <-ctx.Done():
+				break sendJobs
+			case <-recovered:
+			case <-time.After(2 * time.Second):
+			}
+		}
 		select {
 		case <-ctx.Done():
 			break sendJobs

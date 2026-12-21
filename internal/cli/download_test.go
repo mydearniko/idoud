@@ -245,6 +245,95 @@ func TestDownloadCheckpointPreservesVerifiedRangesAcrossInterruptions(t *testing
 	}
 }
 
+func TestDownloadResumeAfterNoProgress(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		explicit bool
+		cancel   bool
+	}{
+		{name: "recover"},
+		{name: "cancel", cancel: true},
+		{name: "explicit", explicit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const payload = "abcd"
+			started := make(chan string, len(payload))
+			release := make(chan struct{}, len(payload))
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodHead {
+					return
+				}
+				key := r.Header.Get("Range")
+				started <- key
+				select {
+				case <-r.Context().Done():
+					return
+				case <-release:
+				}
+				for i := range payload {
+					if key == fmt.Sprintf("bytes=%d-%d", i, i) {
+						w.WriteHeader(http.StatusPartialContent)
+						_, _ = io.WriteString(w, payload[i:i+1])
+						return
+					}
+				}
+				http.Error(w, "unexpected range", http.StatusRequestedRangeNotSatisfiable)
+			}))
+			defer server.Close()
+			plan := protocol.DownloadPlan{FileID: "Recover", Size: int64(len(payload)), Mirrors: []protocol.DownloadMirror{{URL: server.URL, SupportsRange: true, MaxParallel: 4}}}
+			for i := range payload {
+				plan.Ranges = append(plan.Ranges, protocol.DownloadRange{Index: i, Offset: int64(i), End: int64(i), Size: 1})
+			}
+			path := filepath.Join(t.TempDir(), "recover.bin")
+			part := path + ".idoud.part"
+			requireNoError(t, os.WriteFile(part, make([]byte, len(payload)), 0o600), "seed part")
+			state := downloadResumeState{Version: 1, FileID: plan.FileID, Size: plan.Size, PendingAtStart: len(plan.Ranges)}
+			requireNoError(t, saveDownloadResumeState(part+".json", state), "seed checkpoint")
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			d := &downloader{opts: options{parallel: 4, parallelExplicit: tc.explicit, requestTimeout: 4 * time.Second}, client: server.Client()}
+			done := make(chan error, 1)
+			go func() { done <- d.downloadPlanToFile(ctx, plan, &downloadDestination{path: path}) }()
+			for i := range payload {
+				if i == 2 && !tc.explicit {
+					select {
+					case key := <-started:
+						t.Fatalf("started %s before the first range completed", key)
+					case <-time.After(50 * time.Millisecond):
+					}
+					if tc.cancel {
+						cancel()
+						select {
+						case err := <-done:
+							if !errors.Is(err, context.Canceled) {
+								t.Fatalf("cancel: %v", err)
+							}
+						case <-time.After(time.Second):
+							t.Fatal("cancel waited for recovery timer")
+						}
+						return
+					}
+					release <- struct{}{}
+				}
+				select {
+				case <-started:
+				case err := <-done:
+					t.Fatalf("early exit: %v", err)
+				case <-time.After(time.Second):
+					t.Fatalf("request %d blocked", i+1)
+				}
+			}
+			close(release)
+			requireNoError(t, <-done, "resume")
+			got, err := os.ReadFile(path)
+			requireNoError(t, err, "read output")
+			if string(got) != payload {
+				t.Fatalf("output=%q", got)
+			}
+		})
+	}
+}
+
 func TestDownloadPlanToFileResumesOnlyMissingRanges(t *testing.T) {
 	payload := []byte("abcdefgh")
 	phaseOne := true

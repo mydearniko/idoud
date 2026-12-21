@@ -117,6 +117,10 @@ its existing `--verbose` meaning.
   empty file. If a mirror returns a different ETag from the plan or multiple
   ETags (including HTTP trailers), the CLI discards that response and tries
   another eligible mirror. A multipart response cannot replace a single range.
+  If the last attempt saved no new ranges, automatic mode resumes with up to
+  two requests so a slow connection can finish a range before another outage.
+  Normal parallelism returns after the first saved range or two seconds,
+  whichever comes first. An explicit `--parallel` skips this limit.
   A second download to the same destination stops before fetching any ranges
   while the first is writing. Leave its `.idoud.lock` file in place.
   The destination must be a regular file or a new path. If it changes during
