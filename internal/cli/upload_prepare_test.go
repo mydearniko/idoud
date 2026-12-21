@@ -189,6 +189,26 @@ func TestPrepareUploadRetriesTransientMasterFailure(t *testing.T) {
 	failIf(t, requests != 2, "prepare requests=%d, want 2", requests)
 }
 
+func TestPrepareUploadRejectsRetryBeyondResumeWindow(t *testing.T) {
+	base, err := url.Parse("https://master.example")
+	requireNoError(t, err, "")
+	requests := 0
+	u := &uploader{
+		opts: options{serverBase: base, chunkSize: defaultChunkSize, requestTimeout: time.Second, resumeTimeout: time.Second, retries: 6, uploadKey: "key"},
+		client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			requests++
+			r.Body.Close()
+			return &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": {"60"}}, Body: http.NoBody}, nil
+		})},
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	err = u.prepareUpload(ctx, &sourceFile{uploadName: "file.bin", knownSize: true, size: 4})
+	if err == nil || !strings.Contains(err.Error(), "upload prepare resume timeout") || requests != 1 {
+		t.Fatalf("requests=%d, error=%v", requests, err)
+	}
+}
+
 func TestPrepareUploadRefreshesCompletedAutomaticResumeTarget(t *testing.T) {
 	isolateUploadCache(t)
 	const resumeID = "completed-upload-resume"

@@ -57,6 +57,9 @@ func (u *uploader) prepareUpload(ctx context.Context, src *sourceFile) error {
 	var lastErr error
 	resumeKeyRefreshed := false
 	for attempt := 0; ; attempt++ {
+		if lastErr != nil && !u.retryFits(started, 0) {
+			return fmt.Errorf("upload prepare resume timeout: %w", lastErr)
+		}
 		err := u.prepareUploadOnce(ctx, src)
 		if err == nil {
 			return nil
@@ -80,14 +83,14 @@ func (u *uploader) prepareUpload(ctx context.Context, src *sourceFile) error {
 		if !errors.As(err, &reqErr) || reqErr == nil || !retryablePrepareFailure(ctx, reqErr) {
 			return err
 		}
-		if u.opts.resumeTimeout > 0 && time.Since(started) >= u.opts.resumeTimeout {
-			return fmt.Errorf("upload prepare resume timeout: %w", lastErr)
-		}
 		delay := retryBackoff(attempt + 1)
 		if attempt >= u.opts.retries {
 			delay = 10 * time.Second
 		}
 		delay = retryDelayForError(delay, err)
+		if !u.retryFits(started, delay) {
+			return fmt.Errorf("upload prepare resume timeout: %w", err)
+		}
 		u.logf("upload prepare retry attempt=%d status=%d delay=%s retry_after=%s err=%v", attempt+1, reqErr.status, delay, reqErr.retryAfter, err)
 		if u.ui != nil {
 			u.ui.retried()

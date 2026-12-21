@@ -215,6 +215,9 @@ func (u *uploader) uploadEmptyWithRetry(ctx context.Context, src *sourceFile, ur
 	var lastErr error
 	started := time.Now()
 	for attempt := 0; ; attempt++ {
+		if attempt > 0 && !u.retryFits(started, 0) {
+			break
+		}
 		body, status, err := u.uploadEmptyOnce(ctx, src, attempt)
 		if inputErr := src.checkInput(); inputErr != nil {
 			return inputErr
@@ -228,9 +231,6 @@ func (u *uploader) uploadEmptyWithRetry(ctx context.Context, src *sourceFile, ur
 		if !isRetryableStatus(ctx, status, err) {
 			break
 		}
-		if u.opts.resumeTimeout > 0 && time.Since(started) >= u.opts.resumeTimeout {
-			break
-		}
 
 		delay := retryBackoff(attempt + 1)
 		if routeFailure(status, err) {
@@ -242,6 +242,9 @@ func (u *uploader) uploadEmptyWithRetry(ctx context.Context, src *sourceFile, ur
 			delay = 10 * time.Second
 		}
 		delay = retryDelayForError(delay, err)
+		if !u.retryFits(started, delay) {
+			break
+		}
 		retryAfter, backpressure, route := time.Duration(0), false, ""
 		if reqErr != nil {
 			retryAfter, backpressure, route = reqErr.retryAfter, reqErr.backpressure, debugSafeRouteOrigin(reqErr.route)
@@ -341,6 +344,11 @@ func (u *uploader) doChunkAttempt(
 	return first.body, first.status, first.err
 }
 
+// Never shorten Retry-After to squeeze another attempt into the window.
+func (u *uploader) retryFits(start time.Time, delay time.Duration) bool {
+	return u.opts.resumeTimeout <= 0 || delay < u.opts.resumeTimeout-time.Since(start)
+}
+
 func (u *uploader) retryChunkUpload(
 	ctx context.Context,
 	chunkIndex int64,
@@ -363,6 +371,9 @@ func (u *uploader) retryChunkUpload(
 	// HTTP-level errors (status > 0) use the normal retry budget.
 	retryStartedAt := time.Now()
 	for attempt := 0; ; attempt++ {
+		if attempt > 0 && !u.retryFits(retryStartedAt, 0) {
+			break
+		}
 		body, status, err := u.doChunkAttempt(ctx, chunkIndex, finalChunk, attempt, once)
 		if err == nil {
 			urls.set(publicResultURL(body, u.opts.speedtest))
@@ -390,9 +401,6 @@ func (u *uploader) retryChunkUpload(
 		if u != nil && u.streamAdaptive != nil {
 			u.streamAdaptive.observeRetry(status)
 		}
-		if u.opts.resumeTimeout > 0 && time.Since(retryStartedAt) >= u.opts.resumeTimeout {
-			break
-		}
 
 		delay := retryBackoff(attempt + 1)
 		if routeFailure(status, err) {
@@ -404,6 +412,9 @@ func (u *uploader) retryChunkUpload(
 			delay = 10 * time.Second
 		}
 		delay = retryDelayForError(delay, err)
+		if !u.retryFits(retryStartedAt, delay) {
+			break
+		}
 		retryAfter, backpressure, route := time.Duration(0), false, ""
 		if reqErr != nil {
 			retryAfter, backpressure, route = reqErr.retryAfter, reqErr.backpressure, debugSafeRouteOrigin(reqErr.route)

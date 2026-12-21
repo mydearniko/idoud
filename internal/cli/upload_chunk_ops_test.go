@@ -15,6 +15,36 @@ import (
 	"time"
 )
 
+func TestUploadRetryAfterBeyondWindow(t *testing.T) {
+	for _, size := range []int64{0, 4} {
+		target, err := url.Parse("https://node.example/Resume1/file.bin")
+		requireNoError(t, err, "")
+		requests := 0
+		u := &uploader{
+			opts: options{chunkSize: 4, uploadKey: "key", resumeTimeout: time.Second, retries: 6, requestTimeout: time.Second, finalChunkTimeout: time.Second},
+			client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				requests++
+				if r.Body != nil {
+					r.Body.Close()
+				}
+				return &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": {"60"}}, Body: http.NoBody}, nil
+			})},
+		}
+		src := &sourceFile{uploadURL: target.String(), uploadURLParsed: target, readerAt: bytes.NewReader([]byte("data")), knownSize: true, size: size}
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		if size == 0 {
+			err = u.uploadEmptyWithRetry(ctx, src, newURLCapture(src))
+		} else {
+			err = u.uploadChunkWithRetry(ctx, src, 0, false, newURLCapture(src))
+		}
+		cancel()
+		var reqErr *requestError
+		if !errors.As(err, &reqErr) || reqErr.status != http.StatusTooManyRequests || requests != 1 {
+			t.Fatalf("size=%d requests=%d error=%v", size, requests, err)
+		}
+	}
+}
+
 func TestChunkRetryFallsBackToMasterAfterNodeOutage(t *testing.T) {
 	masterBase, err := url.Parse("https://master.example")
 	requireNoError(t, err, "")
