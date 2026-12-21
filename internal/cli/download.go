@@ -994,7 +994,7 @@ func verifyDownloadCheckpoint(ctx context.Context, file *os.File, plan protocol.
 				}
 				r := plan.Ranges[i]
 				key := downloadRangeKey(r)
-				if state.Completed[key] && !downloadRangeDigestMatches(file, r, state.Digests[key], buf) {
+				if state.Completed[key] && !downloadRangeDigestMatches(ctx, file, r, state.Digests[key], buf) {
 					mu.Lock()
 					invalid = append(invalid, key)
 					mu.Unlock()
@@ -1016,12 +1016,13 @@ func verifyDownloadCheckpoint(ctx context.Context, file *os.File, plan protocol.
 // downloadRangeDigestMatches hashes only the range's bytes from the opened
 // part file. It runs on resume only; the clean path computes the same digest
 // inline while the range is written.
-func downloadRangeDigestMatches(file *os.File, r protocol.DownloadRange, want string, buf []byte) bool {
+func downloadRangeDigestMatches(ctx context.Context, file io.ReaderAt, r protocol.DownloadRange, want string, buf []byte) bool {
 	if want == "" {
 		return false
 	}
 	hasher := sha256.New()
-	if n, err := io.CopyBuffer(hasher, io.NewSectionReader(file, r.Offset, r.Size), buf); err != nil || n != r.Size {
+	src := contextReader{ctx: ctx, reader: io.NewSectionReader(file, r.Offset, r.Size)}
+	if n, err := io.CopyBuffer(hasher, &src, buf); err != nil || n != r.Size {
 		return false
 	}
 	return strings.EqualFold(hex.EncodeToString(hasher.Sum(nil)), want)

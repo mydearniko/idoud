@@ -145,6 +145,31 @@ func TestDownloadCheckpointVisibleWhenWorkerReturns(t *testing.T) {
 	wg.Wait()
 }
 
+type cancelAfterReadAt struct {
+	io.ReaderAt
+	cancel context.CancelFunc
+	read   int
+}
+
+func (r *cancelAfterReadAt) ReadAt(p []byte, off int64) (int, error) {
+	n, err := r.ReaderAt.ReadAt(p, off)
+	r.read += n
+	r.cancel()
+	return n, err
+}
+
+func TestDownloadCheckpointStopsReadingCanceledRange(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	data := []byte("abcdefgh")
+	file := &cancelAfterReadAt{ReaderAt: bytes.NewReader(data), cancel: cancel}
+	r := protocol.DownloadRange{Size: int64(len(data)), End: int64(len(data)) - 1}
+	buf := make([]byte, 2)
+	if downloadRangeDigestMatches(ctx, file, r, downloadTestRangeDigest(data), buf) || file.read != len(buf) {
+		t.Fatalf("canceled verification read %d bytes, want only the first buffer", file.read)
+	}
+}
+
 func BenchmarkVerifyDownloadCheckpoint(b *testing.B) {
 	file, err := os.CreateTemp(b.TempDir(), "resume")
 	if err != nil {

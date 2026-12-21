@@ -426,7 +426,7 @@ func TestArchiveProducerCleanupWaitIsBounded(t *testing.T) {
 func TestArchiveContextReaderStopsBeforeAnotherRead(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	reader := &archiveContextReader{ctx: ctx, reader: strings.NewReader("data")}
+	reader := &contextReader{ctx: ctx, reader: strings.NewReader("data")}
 	if _, err := reader.Read(make([]byte, 4)); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Read error=%v, want context.Canceled", err)
 	}

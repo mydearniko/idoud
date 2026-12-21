@@ -430,7 +430,7 @@ func writeArchiveFileDirect(ctx context.Context, tarWriter *tar.Writer, filePath
 	if err != nil {
 		return err
 	}
-	written, copyErr := io.CopyBuffer(tarWriter, &archiveContextReader{
+	written, copyErr := io.CopyBuffer(tarWriter, &contextReader{
 		ctx:    ctx,
 		reader: io.LimitReader(file, expected.Size()),
 	}, copyBuffer)
@@ -483,12 +483,12 @@ func writeTarPathSequentialWithBuffer(ctx context.Context, tarWriter *tar.Writer
 	})
 }
 
-type archiveContextReader struct {
+type contextReader struct {
 	ctx    context.Context
 	reader io.Reader
 }
 
-func (r *archiveContextReader) Read(p []byte) (int, error) {
+func (r *contextReader) Read(p []byte) (int, error) {
 	if r == nil || r.reader == nil {
 		return 0, io.EOF
 	}
