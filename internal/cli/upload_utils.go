@@ -164,7 +164,6 @@ func buildTransport(insecure bool, disableIPv6 bool, parallel int, forcedIP stri
 		// aborts on slower links.
 		ResponseHeaderTimeout: 0,
 		WriteBufferSize:       256 << 10,
-		ReadBufferSize:        64 << 10,
 	}
 
 	// In forced-IP mode, perform TLS handshake explicitly so SNI is always

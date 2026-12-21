@@ -87,8 +87,13 @@ func runTransfer(args []string) int {
 	}
 
 	if opts.download {
+		transport := buildTransport(opts.insecureTLS, opts.noIPv6, downloadTransportParallel(opts), "", bind)
+		// Size the larger buffer for the payload direction. GETs only send
+		// headers, so keep net/http's default write buffer per connection.
+		transport.WriteBufferSize = 0
+		transport.ReadBufferSize = 64 << 10
 		client := &http.Client{
-			Transport: strictWrapTransport(buildTransport(opts.insecureTLS, opts.noIPv6, downloadTransportParallel(opts), "", bind)),
+			Transport: strictWrapTransport(transport),
 			Timeout:   downloadTimeout(opts),
 		}
 		d := &downloader{opts: opts, client: client}
