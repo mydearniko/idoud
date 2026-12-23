@@ -771,6 +771,7 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 		return fmt.Errorf("stat download checkpoint: %w", err)
 	}
 	state := loadDownloadResumeState(statePath)
+	savedRanges := len(state.Completed)
 	part, err := os.Lstat(partPath)
 	if err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("stat download part: %w", err)
@@ -807,6 +808,8 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 			_ = out.Close()
 		}
 	}()
+	var overlapVerify bool
+	var verifyRanges []protocol.DownloadRange
 	if canResume {
 		// Verify and update the very same file. Never extend a shortened
 		// part with zeroes and then trust its checkpoint.
@@ -823,15 +826,35 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 		if err := prepareResumedPart(out, info, mode); err != nil {
 			return fmt.Errorf("prepare download part: %w", err)
 		}
-		if err := verifyDownloadCheckpoint(ctx, out, plan, &state); err != nil {
-			return err
+		// A partial resume with both completed and missing ranges can verify
+		// the completed ranges while the missing-range batch transfers. The
+		// read-only verifier never mutates state maps; reconciliation waits
+		// until it has joined.
+		if len(state.Completed) != 0 {
+			completedCount := 0
+			for _, r := range plan.Ranges {
+				if state.Completed[downloadRangeKey(r)] {
+					completedCount++
+				}
+			}
+			if completedCount > 0 && completedCount < len(plan.Ranges) {
+				overlapVerify = true
+				verifyRanges = make([]protocol.DownloadRange, 0, completedCount)
+				for _, r := range plan.Ranges {
+					if state.Completed[downloadRangeKey(r)] {
+						verifyRanges = append(verifyRanges, r)
+					}
+				}
+			}
+		}
+		if !overlapVerify {
+			if err := verifyDownloadCheckpoint(ctx, out, plan, &state); err != nil {
+				return err
+			}
 		}
 	}
 	if !canResume {
-		state = downloadResumeState{Version: 1, FileID: plan.FileID, Size: plan.Size, ETag: plan.ETag, Completed: make(map[string]bool)}
-	}
-	if state.Completed == nil {
-		state.Completed = make(map[string]bool)
+		state = downloadResumeState{Version: 1, FileID: plan.FileID, Size: plan.Size, ETag: plan.ETag}
 	}
 	// Workers and probes only read the plan. Filter into a separate slice
 	// only when a checkpoint has ranges to skip.
@@ -869,7 +892,9 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 		closed, err = d.publishDownloadPart(out, plan.Size, dst, statePath)
 		return err
 	}
-	probeCtx, cancelProbes := context.WithCancel(ctx)
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	probeCtx, cancelProbes := context.WithCancel(runCtx)
 	defer cancelProbes()
 	if d.ui != nil {
 		d.ui.setPhase(transferPhaseConnecting)
@@ -883,14 +908,26 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 	stalled := canResume && state.PendingAtStart == len(pendingRanges)
 	state.PendingAtStart = len(pendingRanges)
 	checkpointStarted := time.Now()
-	if err := saveDownloadResumeState(statePath, state); err != nil {
-		return fmt.Errorf("save download checkpoint: %w", err)
-	}
 	checkpoint, err := newDownloadCheckpoint(state, plan.Ranges)
 	if err != nil {
 		return fmt.Errorf("prepare download checkpoint: %w", err)
 	}
+	// Verification can only remove completed ranges. A stalled retry with
+	// no invalidations already has this state on disk, regardless of key order.
+	if !stalled || len(state.Completed) != savedRanges {
+		if err := writeResumeCheckpoint(statePath, checkpoint.bytes); err != nil {
+			return fmt.Errorf("save download checkpoint: %w", err)
+		}
+	}
 	d.phaseStats.addCheckpoint(time.Since(checkpointStarted))
+	var verifier *downloadCheckpointVerifier
+	if overlapVerify {
+		verifier = startDownloadCheckpointVerification(runCtx, out, verifyRanges, state.Completed, state.Digests)
+		defer func() {
+			cancelRun()
+			verifier.wait()
+		}()
+	}
 	// Join only after local setup completes. Workers need probe results
 	// before issuing any payload GET, but nothing above this point should
 	// wait on network health. The join retains the original launch-time
@@ -908,15 +945,124 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 		d.ui.setPhase(transferPhaseTransferring)
 	}
 
+	commits := downloadCheckpointQueue{checkpoint: &checkpoint, path: statePath, stats: d.phaseStats}
+	var overlapMu sync.Mutex
+	var overlapCompleted map[string]string
+	var onComplete func(protocol.DownloadRange, string)
+	if overlapVerify {
+		onComplete = func(r protocol.DownloadRange, digest string) {
+			overlapMu.Lock()
+			if overlapCompleted == nil {
+				overlapCompleted = make(map[string]string)
+			}
+			overlapCompleted[downloadRangeKey(r)] = digest
+			overlapMu.Unlock()
+		}
+	}
+	if err := d.runDownloadRangeBatch(runCtx, cancelRun, out, plan, pendingRanges, probes, &commits, stalled, onComplete); err != nil {
+		return err
+	}
+	if verifier != nil {
+		invalid, verifyErr := verifier.wait()
+		if verifyErr != nil {
+			return verifyErr
+		}
+		if len(invalid) > 0 {
+			invalidSet := make(map[string]struct{}, len(invalid))
+			for _, key := range invalid {
+				invalidSet[key] = struct{}{}
+				delete(state.Completed, key)
+				delete(state.Digests, key)
+			}
+			overlapMu.Lock()
+			for key, digest := range overlapCompleted {
+				if _, bad := invalidSet[key]; bad {
+					continue
+				}
+				if state.Completed == nil {
+					state.Completed = make(map[string]bool)
+				}
+				if state.Digests == nil {
+					state.Digests = make(map[string]string)
+				}
+				state.Completed[key] = true
+				state.Digests[key] = digest
+			}
+			overlapMu.Unlock()
+
+			refetchRanges := make([]protocol.DownloadRange, 0, len(invalidSet))
+			completedBytes, completedRanges = 0, 0
+			for _, r := range plan.Ranges {
+				key := downloadRangeKey(r)
+				if _, bad := invalidSet[key]; bad {
+					refetchRanges = append(refetchRanges, r)
+				} else if state.Completed[key] {
+					completedBytes += r.Size
+					completedRanges++
+				}
+			}
+			// Rebuild the durable checkpoint without invalid entries, keeping
+			// every verified initial and successful first-batch completion.
+			state.PendingAtStart = len(refetchRanges)
+			checkpoint, err = newDownloadCheckpoint(state, plan.Ranges)
+			if err != nil {
+				return fmt.Errorf("prepare download checkpoint: %w", err)
+			}
+			checkpointStarted := time.Now()
+			if err := writeResumeCheckpoint(statePath, checkpoint.bytes); err != nil {
+				return fmt.Errorf("save download checkpoint: %w", err)
+			}
+			d.phaseStats.addCheckpoint(time.Since(checkpointStarted))
+			if d.ui != nil {
+				d.ui.setBaseline(completedBytes, completedRanges)
+				d.ui.setPhase(transferPhaseTransferring)
+			}
+
+			// Stop and join the first probe wave before starting the refetch
+			// wave so a stale probe cannot publish a result into the new wave's
+			// route state.
+			cancelProbes()
+			if probeState != nil {
+				probeState.wait()
+			}
+			refetchProbeCtx, cancelRefetchProbes := context.WithCancel(runCtx)
+			defer cancelRefetchProbes()
+			var refetchProbes map[string]chan struct{}
+			if refetchState := d.launchDownloadRouteProbes(refetchProbeCtx, plan, refetchRanges); refetchState != nil {
+				refetchProbes = refetchState.join(runCtx, plan)
+			}
+			commits = downloadCheckpointQueue{checkpoint: &checkpoint, path: statePath, stats: d.phaseStats}
+			if err := d.runDownloadRangeBatch(runCtx, cancelRun, out, plan, refetchRanges, refetchProbes, &commits, false, nil); err != nil {
+				return err
+			}
+		}
+	}
+	if d.ui != nil {
+		d.ui.setPhase(transferPhaseSaving)
+	}
+	closed, err = d.publishDownloadPart(out, plan.Size, dst, statePath)
+	return err
+}
+
+// runDownloadRangeBatch runs one disjoint set of ranges through the shared
+// route and checkpoint machinery. cancel cancels the caller's batch context
+// on the first worker error so concurrent verification stops promptly.
+func (d *downloader) runDownloadRangeBatch(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	out *os.File,
+	plan protocol.DownloadPlan,
+	pendingRanges []protocol.DownloadRange,
+	probes map[string]chan struct{},
+	commits *downloadCheckpointQueue,
+	stalled bool,
+	onComplete func(protocol.DownloadRange, string),
+) error {
 	workers := d.downloadWorkerCount(plan, pendingRanges)
 	d.rangeWorkers = workers
 	d.remaining.Store(int64(len(pendingRanges)))
 	jobs := make(chan protocol.DownloadRange)
 	errCh := make(chan error, 1)
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	commits := downloadCheckpointQueue{checkpoint: &checkpoint, path: statePath, stats: d.phaseStats}
 	// Two 10 MiB ranges fit in the two-second grace at 100 Mbit/s.
 	const recoveryWidth = 2
 	var recovered chan struct{}
@@ -936,7 +1082,7 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 	}
 	var wg sync.WaitGroup
 	wg.Add(workers)
-	for i := 0; i < workers; i++ {
+	for range workers {
 		go func() {
 			defer wg.Done()
 			for r := range jobs {
@@ -963,6 +1109,9 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 					default:
 					}
 					return
+				}
+				if onComplete != nil {
+					onComplete(r, digest)
 				}
 				if signalRecovery != nil {
 					signalRecovery()
@@ -996,14 +1145,7 @@ sendJobs:
 		return err
 	default:
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if d.ui != nil {
-		d.ui.setPhase(transferPhaseSaving)
-	}
-	closed, err = d.publishDownloadPart(out, plan.Size, dst, statePath)
-	return err
+	return ctx.Err()
 }
 
 func downloadRangeKey(r protocol.DownloadRange) string {
@@ -1013,10 +1155,13 @@ func downloadRangeKey(r protocol.DownloadRange) string {
 	return string(strconv.AppendInt(b, r.End, 10))
 }
 
-// Old checkpoints without digests and mismatching local bytes are refetched.
-func verifyDownloadCheckpoint(ctx context.Context, file *os.File, plan protocol.DownloadPlan, state *downloadResumeState) error {
+// invalidDownloadCheckpointRanges hashes only the completed ranges in ranges
+// and returns the keys whose local bytes do not match their recorded digest.
+// It never mutates completed or digests, so a caller can run it alongside
+// writes to disjoint ranges.
+func invalidDownloadCheckpointRanges(ctx context.Context, file io.ReaderAt, ranges []protocol.DownloadRange, completed map[string]bool, digests map[string]string) ([]string, error) {
 	// Keep reads near the sequential frontier and cap scratch space at 512 KiB.
-	workers := min(4, runtime.GOMAXPROCS(0), len(state.Completed), len(plan.Ranges))
+	workers := min(4, runtime.GOMAXPROCS(0), len(completed), len(ranges))
 	var next atomic.Int64
 	var mu sync.Mutex
 	var invalid []string
@@ -1026,14 +1171,15 @@ func verifyDownloadCheckpoint(ctx context.Context, file *os.File, plan protocol.
 		go func() {
 			defer wg.Done()
 			buf := make([]byte, 128<<10)
+			hasher := sha256.New()
 			for ctx.Err() == nil {
 				i := next.Add(1) - 1
-				if i >= int64(len(plan.Ranges)) {
+				if i >= int64(len(ranges)) {
 					return
 				}
-				r := plan.Ranges[i]
+				r := ranges[i]
 				key := downloadRangeKey(r)
-				if state.Completed[key] && !downloadRangeDigestMatches(ctx, file, r, state.Digests[key], buf) {
+				if completed[key] && !downloadRangeDigestMatches(ctx, file, r, digests[key], buf, hasher) {
 					mu.Lock()
 					invalid = append(invalid, key)
 					mu.Unlock()
@@ -1043,6 +1189,15 @@ func verifyDownloadCheckpoint(ctx context.Context, file *os.File, plan protocol.
 	}
 	wg.Wait()
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return invalid, nil
+}
+
+// Old checkpoints without digests and mismatching local bytes are refetched.
+func verifyDownloadCheckpoint(ctx context.Context, file *os.File, plan protocol.DownloadPlan, state *downloadResumeState) error {
+	invalid, err := invalidDownloadCheckpointRanges(ctx, file, plan.Ranges, state.Completed, state.Digests)
+	if err != nil {
 		return err
 	}
 	for _, key := range invalid {
@@ -1052,19 +1207,47 @@ func verifyDownloadCheckpoint(ctx context.Context, file *os.File, plan protocol.
 	return nil
 }
 
+type downloadCheckpointVerifier struct {
+	wg      sync.WaitGroup
+	invalid []string
+	err     error
+}
+
+func startDownloadCheckpointVerification(ctx context.Context, file io.ReaderAt, ranges []protocol.DownloadRange, completed map[string]bool, digests map[string]string) *downloadCheckpointVerifier {
+	v := &downloadCheckpointVerifier{}
+	v.wg.Add(1)
+	go func() {
+		defer v.wg.Done()
+		v.invalid, v.err = invalidDownloadCheckpointRanges(ctx, file, ranges, completed, digests)
+	}()
+	return v
+}
+
+func (v *downloadCheckpointVerifier) wait() ([]string, error) {
+	if v == nil {
+		return nil, nil
+	}
+	v.wg.Wait()
+	return v.invalid, v.err
+}
+
 // downloadRangeDigestMatches hashes only the range's bytes from the opened
 // part file. It runs on resume only; the clean path computes the same digest
 // inline while the range is written.
-func downloadRangeDigestMatches(ctx context.Context, file io.ReaderAt, r protocol.DownloadRange, want string, buf []byte) bool {
-	if want == "" {
+func downloadRangeDigestMatches(ctx context.Context, file io.ReaderAt, r protocol.DownloadRange, want string, buf []byte, hasher hash.Hash) bool {
+	var expected [sha256.Size]byte
+	if len(want) != hex.EncodedLen(len(expected)) {
 		return false
 	}
-	hasher := sha256.New()
+	if _, err := hex.Decode(expected[:], []byte(want)); err != nil {
+		return false
+	}
+	hasher.Reset()
 	src := contextReader{ctx: ctx, reader: io.NewSectionReader(file, r.Offset, r.Size)}
 	if n, err := io.CopyBuffer(hasher, &src, buf); err != nil || n != r.Size {
 		return false
 	}
-	return strings.EqualFold(hex.EncodeToString(hasher.Sum(nil)), want)
+	return bytes.Equal(hasher.Sum(buf[:0]), expected[:])
 }
 
 // publishDownloadPart syncs a fully written part file, closes it, atomically
@@ -1175,7 +1358,7 @@ func (q *downloadCheckpointQueue) flush() error {
 func (q *downloadCheckpointQueue) snapshot() []byte {
 	q.mu.Lock()
 	for _, entry := range q.pending {
-		q.checkpoint.add(entry.r, entry.digest)
+		q.checkpoint.add(downloadRangeKey(entry.r), entry.digest)
 	}
 	q.pending = q.pending[:0]
 	q.mu.Unlock()
@@ -1191,29 +1374,48 @@ func newDownloadCheckpoint(state downloadResumeState, ranges []protocol.Download
 	}
 	c := downloadCheckpoint{digests: append(header[:len(header)-1], `,"digests":{`...)}
 	if len(completed) != 0 {
+		// Reserve both JSON maps in the snapshot and the separate completed
+		// suffix for typical 11-digit offsets. Bound the estimate by the plan.
+		n := min(len(completed), len(ranges))
+		c.digests = slices.Grow(c.digests, n*128)
+		c.completed = make([]byte, 0, n*32)
 		for _, r := range ranges {
 			key := downloadRangeKey(r)
 			if completed[key] {
-				c.add(r, digests[key])
+				c.add(key, digests[key])
 			}
 		}
 	}
 	return c, nil
 }
 
-func (c *downloadCheckpoint) add(r protocol.DownloadRange, digest string) {
+// appendDownloadCheckpointString appends a JSON-quoted string. Keys are
+// decimal byte bounds and digests are normally hex SHA-256, but a resumed
+// checkpoint can contain arbitrary digest text; escaping it keeps the next
+// snapshot valid JSON.
+func appendDownloadCheckpointString(dst []byte, value string) []byte {
+	for i := range len(value) {
+		c := value[i]
+		if c < 0x20 || c == '"' || c == '\\' || c >= 0x7f {
+			quoted, _ := json.Marshal(value)
+			return append(dst, quoted...)
+		}
+	}
+	dst = append(dst, '"')
+	dst = append(dst, value...)
+	return append(dst, '"')
+}
+
+func (c *downloadCheckpoint) add(key, digest string) {
 	if len(c.completed) != 0 {
 		c.digests = append(c.digests, ',')
 		c.completed = append(c.completed, ',')
 	}
-	// Keys are decimal byte bounds; digests are hex SHA-256, either
-	// calculated on this attempt or already verified against the part.
-	key := downloadRangeKey(r)
-	c.digests = strconv.AppendQuote(c.digests, key)
+	c.digests = appendDownloadCheckpointString(c.digests, key)
 	c.digests = append(c.digests, ':')
-	c.digests = strconv.AppendQuote(c.digests, digest)
-	c.completed = strconv.AppendQuote(c.completed, key)
-	c.completed = append(c.completed, ":true"...)
+	c.digests = appendDownloadCheckpointString(c.digests, digest)
+	c.completed = appendDownloadCheckpointString(c.completed, key)
+	c.completed = append(c.completed, `:true`...)
 }
 
 func (c *downloadCheckpoint) bytes() []byte {
@@ -1224,19 +1426,6 @@ func (c *downloadCheckpoint) bytes() []byte {
 	data = append(data, '}', '}')
 	c.digests = data[:len(c.digests)]
 	return data
-}
-
-func saveDownloadResumeState(path string, state downloadResumeState) error {
-	data, err := json.Marshal(state)
-	if err != nil {
-		return err
-	}
-	// The initial verified state can match an existing checkpoint. Every
-	// subsequent worker save necessarily adds a new range.
-	if existing, readErr := os.ReadFile(path); readErr == nil && bytes.Equal(existing, data) {
-		return nil
-	}
-	return writeResumeCheckpoint(path, func() []byte { return data })
 }
 
 func writeResumeCheckpoint(path string, snapshot func() []byte) error {
@@ -1388,9 +1577,33 @@ func (d *downloader) downloadRangeWithRetry(ctx context.Context, out io.WriterAt
 				d.phaseStats.masterGET.Add(1)
 			}
 			var canSwitch func() bool
-			if attempt == 0 && len(tried) == 1 && len(candidates) > 1 && !d.opts.requestTimeoutSet &&
-				downloadMirrorTierOf(mirror, next, plan).kind == downloadTierNode {
-				canSwitch = func() bool { return d.hasDownloadPeer(plan, candidates, origin, started) }
+			currentTier := downloadMirrorTierOf(mirror, next, plan)
+			canSwitchPeer := len(candidates) > 1
+			if !canSwitchPeer && currentTier.kind == downloadTierNode {
+				// A same-tier probe may still be in flight when the first
+				// healthy result released the wave. Keep the final-range
+				// watchdog armed for it without widening the tier.
+				for _, idx := range mirrorIndexes {
+					if idx != next && downloadMirrorTierOf(plan.Mirrors[idx], idx, plan) == currentTier {
+						canSwitchPeer = true
+						break
+					}
+				}
+			}
+			if attempt == 0 && len(tried) == 1 && canSwitchPeer && !d.opts.requestTimeoutSet &&
+				currentTier.kind == downloadTierNode {
+				canSwitch = func() bool {
+					// Startup probes that were still in flight may have become
+					// healthy since this attempt started. Re-evaluate the
+					// current tier only: a lower tier or master fallback must
+					// not preempt an in-flight same-tier GET.
+					refreshed := d.downloadCandidatesForAttempt(ctx, plan, mirrorIndexes, nil)
+					if len(refreshed) == 0 ||
+						downloadMirrorTierOf(plan.Mirrors[refreshed[0]], refreshed[0], plan) != currentTier {
+						return false
+					}
+					return d.hasDownloadPeer(plan, refreshed, origin, started)
+				}
 			}
 			digest, err := d.downloadRangeOnce(ctx, out, mirror, r, plan.Size, plan.ETag, attempt, canSwitch)
 			attemptElapsed := time.Since(started)
@@ -1519,9 +1732,12 @@ func (d *downloader) launchDownloadRouteProbes(ctx context.Context, plan protoco
 		state.probes[origin] = done
 		go func(origin string, done chan struct{}) {
 			defer func() {
+				// Close done before publishing the result so a worker woken by
+				// this probe observes it as complete rather than pending. Route
+				// health is already published by the probe body.
 				close(done)
-				d.downloadRoutes.signalChange()
 				state.results <- origin
+				d.downloadRoutes.signalChange()
 			}()
 			health, err := url.Parse(origin + "/v1/health")
 			if err != nil {
@@ -1537,6 +1753,12 @@ func (d *downloader) launchDownloadRouteProbes(ctx context.Context, plan protoco
 			}
 			resp, err := d.client.Do(req)
 			if err != nil {
+				// The owning context ending cancels the probe, whether from the
+				// caller or its deadline. That is not evidence the origin is
+				// unhealthy; a probe's own timeout leaves the parent live.
+				if ctx.Err() != nil {
+					return
+				}
 				d.routes.failure(origin, 0, err)
 				return
 			}
@@ -1548,6 +1770,18 @@ func (d *downloader) launchDownloadRouteProbes(ctx context.Context, plan protoco
 		}(origin, done)
 	}
 	return state
+}
+
+// wait joins every probe in this wave. Callers cancel the wave's context
+// first so an in-flight probe stops instead of holding the join to its
+// deadline.
+func (s *downloadRouteProbeState) wait() {
+	if s == nil {
+		return
+	}
+	for _, done := range s.probes {
+		<-done
+	}
 }
 
 func (s *downloadRouteProbeState) join(ctx context.Context, plan protocol.DownloadPlan) map[string]chan struct{} {

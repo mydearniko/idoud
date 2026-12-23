@@ -158,7 +158,7 @@ func runTransfer(args []string) int {
 			seen: make(map[string]struct{}),
 		},
 	}
-	if len(chunkClients) > 0 {
+	if len(chunkClients) > 0 && opts.http2Connections > 0 {
 		u.chunkBodyLanes = make(chan int, len(chunkClients))
 		for i := range chunkClients {
 			u.chunkBodyLanes <- i

@@ -319,6 +319,83 @@ func TestDownloadFailsOverToStandbyWhenPreferredCircuitOpen(t *testing.T) {
 	}
 }
 
+func TestDownloadRouteProbeSuppressesOnlyOwnerContextEnd(t *testing.T) {
+	const a = "https://a.example/file"
+	const b = "https://b.example/file"
+	waitForCtx := func(req *http.Request) (*http.Response, error) {
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	}
+	for _, tc := range []struct {
+		name         string
+		owner        func() (context.Context, context.CancelFunc)
+		transport    func(*http.Request) (*http.Response, error)
+		cancelLaunch bool
+		wantFailures int
+	}{
+		{
+			name: "owner canceled",
+			owner: func() (context.Context, context.CancelFunc) {
+				return context.WithCancel(context.Background())
+			},
+			transport:    waitForCtx,
+			cancelLaunch: true,
+		},
+		{
+			name: "owner deadline",
+			owner: func() (context.Context, context.CancelFunc) {
+				return context.WithTimeout(context.Background(), 20*time.Millisecond)
+			},
+			transport: waitForCtx,
+		},
+		{
+			name: "live parent transport canceled",
+			owner: func() (context.Context, context.CancelFunc) {
+				return context.Background(), func() {}
+			},
+			transport: func(*http.Request) (*http.Response, error) {
+				return nil, context.Canceled
+			},
+			wantFailures: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := tc.owner()
+			defer cancel()
+			d := &downloader{
+				opts:   options{requestTimeout: time.Second},
+				client: &http.Client{Transport: roundTripFunc(tc.transport)},
+			}
+			plan := protocol.DownloadPlan{Size: 1, Mirrors: []protocol.DownloadMirror{
+				{URL: a, SupportsRange: true},
+				{Index: 1, URL: b, SupportsRange: true},
+			}}
+			r := protocol.DownloadRange{Offset: 0, End: 0, Size: 1, MirrorIndexes: []int{0, 1}}
+			state := d.launchDownloadRouteProbes(ctx, plan, []protocol.DownloadRange{r})
+			if state == nil {
+				t.Fatal("route probes were not launched")
+			}
+			if tc.cancelLaunch {
+				cancel()
+			}
+			for origin, done := range state.probes {
+				select {
+				case <-done:
+				case <-time.After(3 * time.Second):
+					t.Fatalf("probe for %s did not finish", origin)
+				}
+				key := routeOriginKey(origin)
+				d.routes.mu.Lock()
+				failures := d.routes.states[key].failures
+				d.routes.mu.Unlock()
+				if failures != tc.wantFailures {
+					t.Fatalf("route %s failures = %d, want %d", origin, failures, tc.wantFailures)
+				}
+			}
+		})
+	}
+}
+
 func TestDownloadDoesNotUseMasterWhileAuthorizedMirrorProbeIsPending(t *testing.T) {
 	for _, tc := range []struct {
 		name       string

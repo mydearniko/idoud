@@ -85,6 +85,14 @@ func newDownloadPlanFixture(t *testing.T, payload []byte, fileID, fileName strin
 	return server
 }
 
+func saveDownloadResumeState(path string, state downloadResumeState) error {
+	data, err := json.Marshal(state)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, 0o600)
+}
+
 func TestDownloadCheckpointQueuePersistsConcurrentCompletions(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "resume.json")
 	checkpoint, err := newDownloadCheckpoint(downloadResumeState{Version: 1, Size: 3}, nil)
@@ -108,6 +116,23 @@ func TestDownloadCheckpointQueuePersistsConcurrentCompletions(t *testing.T) {
 	}
 	if got := loadDownloadResumeState(path); len(got.Completed) != 2 || got.Completed["1-1"] {
 		t.Fatalf("failed save changed the previous checkpoint: %+v", got)
+	}
+}
+
+func TestDownloadCheckpointEscapesResumedDigest(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "resume.json")
+	digest := "quoted\"digest\\line\n"
+	r := protocol.DownloadRange{Offset: 0, End: 0, Size: 1}
+	checkpoint, err := newDownloadCheckpoint(downloadResumeState{
+		Version: 1, Size: 1,
+		Completed: map[string]bool{downloadRangeKey(r): true},
+		Digests:   map[string]string{downloadRangeKey(r): digest},
+	}, []protocol.DownloadRange{r})
+	requireNoError(t, err, "build checkpoint")
+	requireNoError(t, writeResumeCheckpoint(path, checkpoint.bytes), "save checkpoint")
+	state := loadDownloadResumeState(path)
+	if !state.Completed[downloadRangeKey(r)] || state.Digests[downloadRangeKey(r)] != digest {
+		t.Fatalf("resumed state=%+v, want digest %q", state, digest)
 	}
 }
 
@@ -165,8 +190,122 @@ func TestDownloadCheckpointStopsReadingCanceledRange(t *testing.T) {
 	file := &cancelAfterReadAt{ReaderAt: bytes.NewReader(data), cancel: cancel}
 	r := protocol.DownloadRange{Size: int64(len(data)), End: int64(len(data)) - 1}
 	buf := make([]byte, 2)
-	if downloadRangeDigestMatches(ctx, file, r, downloadTestRangeDigest(data), buf) || file.read != len(buf) {
+	if downloadRangeDigestMatches(ctx, file, r, downloadTestRangeDigest(data), buf, sha256.New()) || file.read != len(buf) {
 		t.Fatalf("canceled verification read %d bytes, want only the first buffer", file.read)
+	}
+}
+
+type downloadGatedReaderAt struct {
+	io.ReaderAt
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+	mu      sync.Mutex
+	offsets []int64
+}
+
+func (r *downloadGatedReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	r.once.Do(func() { close(r.started) })
+	r.mu.Lock()
+	r.offsets = append(r.offsets, off)
+	r.mu.Unlock()
+	<-r.release
+	return r.ReaderAt.ReadAt(p, off)
+}
+
+func TestDownloadCheckpointVerificationOverlapsDisjointWrites(t *testing.T) {
+	payload := []byte("abcdefgh")
+	completed := protocol.DownloadRange{Index: 0, Offset: 0, End: 3, Size: 4}
+	missing := protocol.DownloadRange{Index: 1, Offset: 4, End: 7, Size: 4}
+	key := downloadRangeKey(completed)
+	oldDigest := downloadTestRangeDigest([]byte("old!"))
+	state := downloadResumeState{
+		Completed: map[string]bool{key: true},
+		Digests:   map[string]string{key: oldDigest},
+	}
+	reader := &downloadGatedReaderAt{
+		ReaderAt: bytes.NewReader(payload),
+		started:  make(chan struct{}),
+		release:  make(chan struct{}),
+	}
+	verifier := startDownloadCheckpointVerification(t.Context(), reader, []protocol.DownloadRange{completed}, state.Completed, state.Digests)
+	select {
+	case <-reader.started:
+	case <-time.After(time.Second):
+		t.Fatal("verification did not start")
+	}
+	// A missing-range write is disjoint from the completed range being hashed.
+	copy(payload[missing.Offset:], "WXYZ")
+	if len(state.Completed) != 1 || !state.Completed[key] || state.Digests[key] != oldDigest {
+		t.Fatalf("verification mutated state while running: %+v", state)
+	}
+	type verifyResult struct {
+		invalid []string
+		err     error
+	}
+	done := make(chan verifyResult, 1)
+	go func() {
+		invalid, err := verifier.wait()
+		done <- verifyResult{invalid: invalid, err: err}
+	}()
+	select {
+	case result := <-done:
+		t.Fatalf("verification joined before release: invalid=%v err=%v", result.invalid, result.err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(reader.release)
+	var result verifyResult
+	select {
+	case result = <-done:
+	case <-time.After(time.Second):
+		t.Fatal("verification did not join")
+	}
+	requireNoError(t, result.err, "verification")
+	if len(result.invalid) != 1 || result.invalid[0] != key {
+		t.Fatalf("invalid=%v, want [%s]", result.invalid, key)
+	}
+	if len(state.Completed) != 1 || !state.Completed[key] || state.Digests[key] != oldDigest {
+		t.Fatalf("verification mutated state: %+v", state)
+	}
+	reader.mu.Lock()
+	defer reader.mu.Unlock()
+	for _, off := range reader.offsets {
+		if off < completed.Offset || off >= completed.End+1 {
+			t.Fatalf("verifier read offset %d outside completed range", off)
+		}
+	}
+}
+
+func TestDownloadCheckpointVerificationCancellationLeavesStateReadOnly(t *testing.T) {
+	payload := []byte("abcdefgh")
+	completed := protocol.DownloadRange{Index: 0, Offset: 0, End: 3, Size: 4}
+	key := downloadRangeKey(completed)
+	digest := downloadTestRangeDigest(payload[:4])
+	state := downloadResumeState{
+		Completed: map[string]bool{key: true},
+		Digests:   map[string]string{key: digest},
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	reader := &downloadGatedReaderAt{
+		ReaderAt: bytes.NewReader(payload),
+		started:  make(chan struct{}),
+		release:  make(chan struct{}),
+	}
+	verifier := startDownloadCheckpointVerification(ctx, reader, []protocol.DownloadRange{completed}, state.Completed, state.Digests)
+	select {
+	case <-reader.started:
+	case <-time.After(time.Second):
+		t.Fatal("verification did not start")
+	}
+	cancel()
+	close(reader.release)
+	invalid, err := verifier.wait()
+	if !errors.Is(err, context.Canceled) || invalid != nil {
+		t.Fatalf("canceled verification invalid=%v err=%v", invalid, err)
+	}
+	if len(state.Completed) != 1 || !state.Completed[key] || state.Digests[key] != digest {
+		t.Fatalf("canceled verification mutated state: %+v", state)
 	}
 }
 
@@ -394,6 +533,157 @@ func TestDownloadPlanToFileResumesOnlyMissingRanges(t *testing.T) {
 	}
 	if _, err := os.Stat(outputPath + ".idoud.part.json"); !os.IsNotExist(err) {
 		t.Fatalf("checkpoint still exists: %v", err)
+	}
+}
+
+func TestDownloadResumeOverlapReconcilesBeforeRefetch(t *testing.T) {
+	payload := []byte("abcdefghijkl")
+	ranges := []protocol.DownloadRange{
+		{Index: 0, Offset: 0, End: 3, Size: 4, PrimaryMirror: 0},
+		{Index: 1, Offset: 4, End: 7, Size: 4, PrimaryMirror: 0},
+		{Index: 2, Offset: 8, End: 11, Size: 4, PrimaryMirror: 0},
+	}
+	outputPath := filepath.Join(t.TempDir(), "overlap.bin")
+	partPath := outputPath + ".idoud.part"
+	statePath := partPath + ".json"
+	var mu sync.Mutex
+	requests := make(map[int]int)
+	var checkpointErr error
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start, end, ok := parseTestRange(r.Header.Get("Range"))
+		if !ok || start < 0 || end < start || end >= len(payload) {
+			http.Error(w, "range required", http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		mu.Lock()
+		requests[start]++
+		mu.Unlock()
+		if start == 4 {
+			data, err := os.ReadFile(statePath)
+			bad := ""
+			if err != nil {
+				bad = fmt.Sprintf("read checkpoint before refetch: %v", err)
+			} else {
+				var state downloadResumeState
+				if err := json.Unmarshal(data, &state); err != nil {
+					bad = fmt.Sprintf("decode checkpoint before refetch: %v", err)
+				} else if !state.Completed["0-3"] || state.Completed["4-7"] || !state.Completed["8-11"] ||
+					state.Digests["0-3"] == "" || state.Digests["4-7"] != "" || state.Digests["8-11"] == "" {
+					bad = fmt.Sprintf("checkpoint before refetch=%+v", state)
+				} else if n := bytes.Count(data, []byte(`"0-3"`)); n != 2 {
+					bad = fmt.Sprintf("checkpoint key 0-3 occurrences=%d, want 2", n)
+				} else if n := bytes.Count(data, []byte(`"4-7"`)); n != 0 {
+					bad = fmt.Sprintf("checkpoint invalid key occurrences=%d, want 0", n)
+				} else if n := bytes.Count(data, []byte(`"8-11"`)); n != 2 {
+					bad = fmt.Sprintf("checkpoint key 8-11 occurrences=%d, want 2", n)
+				}
+			}
+			if bad != "" {
+				mu.Lock()
+				checkpointErr = errors.New(bad)
+				mu.Unlock()
+			}
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
+		w.Header().Set("Content-Length", strconv.Itoa(end-start+1))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(payload[start : end+1])
+	}))
+	defer server.Close()
+
+	plan := protocol.DownloadPlan{
+		FileID: "Overlap1", FileName: "overlap.bin", Size: int64(len(payload)), ETag: `"overlap-v1"`,
+		Mirrors: []protocol.DownloadMirror{{Index: 0, URL: server.URL, MaxParallel: 2, SupportsRange: true}},
+		Ranges:  ranges,
+	}
+	// Range 0 is valid, range 1 is stale despite its digest, range 2 is missing.
+	requireNoError(t, os.WriteFile(partPath, []byte("abcdXXXX\x00\x00\x00\x00"), 0o600), "seed part")
+	requireNoError(t, saveDownloadResumeState(statePath, downloadResumeState{
+		Version: 1, FileID: plan.FileID, Size: plan.Size, ETag: plan.ETag,
+		Completed: map[string]bool{"0-3": true, "4-7": true},
+		Digests: map[string]string{
+			"0-3": downloadTestRangeDigest(payload[0:4]),
+			"4-7": downloadTestRangeDigest(payload[4:8]),
+		},
+	}), "seed checkpoint")
+
+	d := &downloader{opts: options{parallel: 2, retries: 0, requestTimeout: time.Second}, client: server.Client()}
+	requireNoError(t, d.downloadPlanToFile(context.Background(), plan, &downloadDestination{path: outputPath}), "resume download")
+	got, err := os.ReadFile(outputPath)
+	requireNoError(t, err, "read output")
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("output=%q, want %q", got, payload)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if checkpointErr != nil {
+		t.Fatalf("checkpoint before refetch: %v", checkpointErr)
+	}
+	if requests[0] != 0 || requests[4] != 1 || requests[8] != 1 {
+		t.Fatalf("range requests=%v, want valid range untouched and stale+missing fetched once", requests)
+	}
+	if _, err := os.Stat(statePath); !os.IsNotExist(err) {
+		t.Fatalf("checkpoint still exists after publication: %v", err)
+	}
+}
+
+func TestDownloadResumeOverlapCancelsOnWorkerError(t *testing.T) {
+	payload := []byte("abcdefgh")
+	completed := protocol.DownloadRange{Index: 0, Offset: 0, End: 3, Size: 4, PrimaryMirror: 0}
+	missing := protocol.DownloadRange{Index: 1, Offset: 4, End: 7, Size: 4, PrimaryMirror: 0}
+	started := make(chan struct{})
+	var startOnce sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if r.Header.Get("Range") != "bytes=4-7" {
+			http.Error(w, "unexpected range", http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		startOnce.Do(func() { close(started) })
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+
+	plan := protocol.DownloadPlan{
+		FileID: "OverlapCancel", FileName: "cancel.bin", Size: int64(len(payload)), ETag: `"cancel-v1"`,
+		Mirrors: []protocol.DownloadMirror{{Index: 0, URL: server.URL, SupportsRange: true}},
+		Ranges:  []protocol.DownloadRange{completed, missing},
+	}
+	outputPath := filepath.Join(t.TempDir(), "cancel.bin")
+	partPath := outputPath + ".idoud.part"
+	requireNoError(t, os.WriteFile(partPath, []byte("abcd\x00\x00\x00\x00"), 0o600), "seed part")
+	requireNoError(t, saveDownloadResumeState(partPath+".json", downloadResumeState{
+		Version: 1, FileID: plan.FileID, Size: plan.Size, ETag: plan.ETag,
+		Completed: map[string]bool{downloadRangeKey(completed): true},
+		Digests:   map[string]string{downloadRangeKey(completed): downloadTestRangeDigest(payload[:4])},
+	}), "seed checkpoint")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	d := &downloader{opts: options{parallel: 1, retries: 0, requestTimeout: time.Second}, client: server.Client()}
+	done := make(chan error, 1)
+	go func() { done <- d.downloadPlanToFile(ctx, plan, &downloadDestination{path: outputPath}) }()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("early exit: %v", err)
+	case <-time.After(time.Second):
+		t.Fatal("missing range GET did not start")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancel error=%v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancel did not join transfer")
+	}
+	if _, err := os.Stat(outputPath); !os.IsNotExist(err) {
+		t.Fatalf("published canceled download: %v", err)
 	}
 }
 

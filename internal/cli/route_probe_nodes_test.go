@@ -179,6 +179,79 @@ func TestRouteProbeSinglePartUsesOnlyInitialWaveOfScheduledNode(t *testing.T) {
 	}
 }
 
+func TestRouteProbeSkipsAliasNodeWithOnlyCommittedChunks(t *testing.T) {
+	u, src := stagedAliasPlan(t, []int{0, 1})
+	u.opts.chunkSize = 4
+	src.knownSize = true
+	src.size = 8 * u.opts.chunkSize
+	src.readerAt = bytes.NewReader(make([]byte, int(src.size)))
+	for _, index := range []int64{0, 2, 4, 6} {
+		src.markChunkCommitted(index)
+	}
+	hits := make(chan string, len(src.uploadRouteTargets))
+	u.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		hits <- req.URL.Host
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})}
+	u.probeUploadRoutes(context.Background(), src)
+	seen := make(map[string]int)
+	deadline := time.After(time.Second)
+	for seen["b.example"] < 1 || seen["b1.example"] < 1 {
+		select {
+		case host := <-hits:
+			switch host {
+			case "b.example", "b1.example":
+				seen[host]++
+			default:
+				t.Fatalf("probed idle or deferred host %s", host)
+			}
+		case <-deadline:
+			t.Fatalf("first wave of pending node not probed: %v", seen)
+		}
+	}
+	select {
+	case host := <-hits:
+		t.Fatalf("probed unexpected host %s after first wave", host)
+	case <-time.After(20 * time.Millisecond):
+	}
+}
+
+func TestRouteProbeKnownSizeStreamingSourceProbesAllScheduledNodes(t *testing.T) {
+	u, src := stagedAliasPlan(t, []int{0, 1})
+	u.opts.chunkSize = 4
+	src.knownSize = true
+	src.size = 8 * u.opts.chunkSize
+	for _, index := range []int64{1, 3, 5, 7} {
+		src.markChunkCommitted(index)
+	}
+	hits := make(chan string, len(src.uploadRouteTargets))
+	u.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		hits <- req.URL.Host
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})}
+	u.probeUploadRoutes(context.Background(), src)
+	seen := make(map[string]int)
+	deadline := time.After(time.Second)
+	for seen["a.example"] < 1 || seen["a1.example"] < 1 || seen["b.example"] < 1 || seen["b1.example"] < 1 {
+		select {
+		case host := <-hits:
+			switch host {
+			case "a.example", "a1.example", "b.example", "b1.example":
+				seen[host]++
+			default:
+				t.Fatalf("probed deferred host %s", host)
+			}
+		case <-deadline:
+			t.Fatalf("first wave of scheduled nodes not probed: %v", seen)
+		}
+	}
+	select {
+	case host := <-hits:
+		t.Fatalf("probed unexpected host %s after first wave", host)
+	case <-time.After(20 * time.Millisecond):
+	}
+}
+
 func TestRouteProbeRequiresHealthyAliasPerScheduledPhysicalNode(t *testing.T) {
 	target := func(raw, nodeID string) uploadRouteTarget {
 		parsed := mustParseURL(t, raw)

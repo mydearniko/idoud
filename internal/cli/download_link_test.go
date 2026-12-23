@@ -10,6 +10,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -233,6 +234,84 @@ func TestRouteProbeStalledErrorBody(t *testing.T) {
 	}
 }
 
+// TestDownloadHealthyBestTierProbeDoesNotWaitForSameTierProbe holds the second
+// same-tier health probe while the first is healthy. The primary range GET must
+// start without waiting for the delayed peer or routeProbeJoinGrace; the
+// synctest clock does not advance until the range completes.
+func TestDownloadHealthyBestTierProbeDoesNotWaitForSameTierProbe(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const payload = "primary-range-payload"
+		releaseSlowProbe := make(chan struct{})
+		defer close(releaseSlowProbe)
+		var payloadRequests []string
+		d := &downloader{
+			opts: options{parallel: 1, retries: 0, requestTimeout: 2 * time.Second},
+			client: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Path == "/v1/health" {
+					if req.URL.Host == "slow.example" {
+						select {
+						case <-releaseSlowProbe:
+						case <-req.Context().Done():
+							return nil, req.Context().Err()
+						}
+					}
+					return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+				}
+				start, end, ok := parseTestRange(req.Header.Get("Range"))
+				if !ok || start != 0 || end != len(payload)-1 {
+					return nil, fmt.Errorf("unexpected range %q", req.Header.Get("Range"))
+				}
+				payloadRequests = append(payloadRequests, req.URL.Host+" "+req.Header.Get("Range"))
+				return &http.Response{
+					StatusCode:    http.StatusPartialContent,
+					ContentLength: int64(end - start + 1),
+					Header:        http.Header{"Content-Range": []string{fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload))}},
+					Body:          io.NopCloser(strings.NewReader(payload[start : end+1])),
+				}, nil
+			})},
+		}
+		r := protocol.DownloadRange{
+			Index: 0, Offset: 0, End: int64(len(payload) - 1), Size: int64(len(payload)),
+			PrimaryMirror: 0, MirrorIndexes: []int{0, 1},
+		}
+		plan := protocol.DownloadPlan{
+			FileID: "same-tier-probe", FileName: "same-tier.bin", Size: int64(len(payload)),
+			Mirrors: []protocol.DownloadMirror{
+				{Index: 0, NodeID: "node-primary", URL: "https://primary.example/file", SupportsRange: true},
+				{Index: 1, NodeID: "node-slow", URL: "https://slow.example/file", SupportsRange: true},
+			},
+			Ranges: []protocol.DownloadRange{r},
+		}
+		type downloadResult struct {
+			err error
+			got []byte
+		}
+		done := make(chan downloadResult, 1)
+		go func() {
+			probes := d.launchDownloadRouteProbes(t.Context(), plan, plan.Ranges).join(t.Context(), plan)
+			buf := stdoutRangeBuffer{data: make([]byte, len(payload))}
+			_, err := d.downloadRangeWithRetry(t.Context(), buf, plan, r, probes)
+			done <- downloadResult{err: err, got: append([]byte(nil), buf.data...)}
+		}()
+		synctest.Wait()
+		select {
+		case result := <-done:
+			if result.err != nil {
+				t.Fatalf("download range: %v", result.err)
+			}
+			if string(result.got) != payload {
+				t.Fatalf("payload=%q, want %q", result.got, payload)
+			}
+			wantRequest := fmt.Sprintf("primary.example bytes=0-%d", len(payload)-1)
+			if len(payloadRequests) != 1 || payloadRequests[0] != wantRequest {
+				t.Fatalf("payload requests=%v, want [%s]", payloadRequests, wantRequest)
+			}
+		default:
+			t.Fatal("healthy best-tier range GET waited for delayed same-tier probe")
+		}
+	})
+}
+
 func TestDownloadTrickle(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const size = 10 << 20
@@ -351,6 +430,7 @@ func TestDownloadSilentLastRange(t *testing.T) {
 					d.opts.requestTimeout, d.opts.requestTimeoutSet = 70*time.Second, true
 				}
 				var seen [parts]atomic.Int32
+				var stalledStart time.Time
 				d.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 					if r.URL.Path == "/v1/health" {
 						return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
@@ -361,7 +441,11 @@ func TestDownloadSilentLastRange(t *testing.T) {
 					}
 					i := first / size
 					body := &pacedDownload{ctx: r.Context(), data: data[first : last+1], step: time.Millisecond, stallAt: -1}
-					if seen[i].Add(1) == 1 && (i == parts-1 || tc.name == "two silent" && i == parts-2) {
+					firstSeen := seen[i].Add(1) == 1
+					if firstSeen && i == parts-1 {
+						stalledStart = time.Now()
+					}
+					if firstSeen && (i == parts-1 || tc.name == "two silent" && i == parts-2) {
 						switch tc.name {
 						case "headers":
 							<-r.Context().Done()
@@ -401,7 +485,17 @@ func TestDownloadSilentLastRange(t *testing.T) {
 				for i := range seen {
 					gets += seen[i].Load()
 				}
-				if elapsed := time.Since(start); elapsed != want || gets != tc.gets {
+				// The immediate healthy-probe join can start the last range one
+				// transfer behind a same-tier peer whose primary probe is still
+				// pending. Measure the watchdog and body from this range's own GET.
+				measured := start
+				if tc.name == "restricted" || tc.name == "restricted prefix" {
+					if stalledStart.IsZero() {
+						t.Fatal("stalled range request never started")
+					}
+					measured = stalledStart
+				}
+				if elapsed := time.Since(measured); elapsed != want || gets != tc.gets {
 					t.Fatalf("got %v and %d GETs, want %v and %d", elapsed, gets, want, tc.gets)
 				}
 			})

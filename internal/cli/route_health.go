@@ -324,6 +324,91 @@ func uploadPhysicalNodeKey(target uploadRouteTarget) string {
 	return ""
 }
 
+// scheduledPendingNodeKeys returns the physical nodes that own at least one
+// uncommitted chunk. Chunk ownership is periodic under the alias schedule, so
+// counting assigned chunks per node and subtracting committed chunks avoids
+// materializing every pending chunk of a large upload. Single-part alias
+// uploads only require the preferred node's alias group; only seekable
+// multi-part sources can skip committed chunks, while known-size streams still
+// upload every chunk.
+func scheduledPendingNodeKeys(u *uploader, src *sourceFile, targets []uploadRouteTarget) map[string]struct{} {
+	required := make(map[string]struct{})
+	if u == nil || src == nil || len(targets) == 0 {
+		return required
+	}
+	if !src.knownSize || src.size <= 0 || u.opts.chunkSize <= 0 {
+		return scheduledPrimaryNodeKeys(src, targets)
+	}
+	totalChunks := (src.size-1)/u.opts.chunkSize + 1
+	if totalChunks == 1 {
+		preferred := scheduledUploadRouteIndex(src, len(targets), 0)
+		if preferred >= 0 && preferred < len(targets) {
+			if key := uploadPhysicalNodeKey(targets[preferred]); key != "" {
+				required[key] = struct{}{}
+			}
+		}
+		return required
+	}
+	if src.readerAt == nil {
+		return scheduledPrimaryNodeKeys(src, targets)
+	}
+	period := 1
+	if len(targets) > 1 {
+		switch {
+		case len(src.uploadAliasTargets) > 0:
+			period = len(src.uploadAliasTargets)
+			if len(src.uploadTargetSchedule) > 0 {
+				period = len(src.uploadTargetSchedule)
+			}
+		case len(src.uploadTargetSchedule) > 0:
+			period = len(src.uploadTargetSchedule)
+		default:
+			period = len(targets)
+		}
+	}
+	assigned := make(map[string]int64)
+	for residue := range period {
+		if int64(residue) >= totalChunks {
+			break
+		}
+		preferred := scheduledUploadRouteIndex(src, len(targets), int64(residue))
+		if preferred < 0 || preferred >= len(targets) {
+			continue
+		}
+		key := uploadPhysicalNodeKey(targets[preferred])
+		if key == "" {
+			continue
+		}
+		assigned[key] += (totalChunks-1-int64(residue))/int64(period) + 1
+	}
+	if len(assigned) == 0 {
+		return required
+	}
+	committed := make(map[string]int64, len(assigned))
+	src.committedMu.Lock()
+	for index := range src.committedChunks {
+		if index < 0 || index >= totalChunks {
+			continue
+		}
+		preferred := scheduledUploadRouteIndex(src, len(targets), index)
+		if preferred < 0 || preferred >= len(targets) {
+			continue
+		}
+		key := uploadPhysicalNodeKey(targets[preferred])
+		if _, ok := assigned[key]; !ok {
+			continue
+		}
+		committed[key]++
+	}
+	src.committedMu.Unlock()
+	for key, count := range assigned {
+		if committed[key] < count {
+			required[key] = struct{}{}
+		}
+	}
+	return required
+}
+
 func scheduledPrimaryNodeKeys(src *sourceFile, targets []uploadRouteTarget) map[string]struct{} {
 	required := make(map[string]struct{})
 	add := func(index int) {
@@ -562,13 +647,11 @@ func (u *uploader) probeUploadRoutes(ctx context.Context, src *sourceFile) {
 		targets = legacyUploadRouteTargets(src)
 	}
 	requiredNodes := scheduledPrimaryNodeKeys(src, targets)
-	if u.aliasPlan && src.knownSize && src.size > 0 && src.size <= u.opts.chunkSize && len(targets) > 0 {
-		// Only part zero can use a primary route for this transfer. Keep all
-		// its sibling aliases, but don't probe or await unrelated nodes.
-		preferred := scheduledUploadRouteIndex(src, len(targets), 0)
-		if key := uploadPhysicalNodeKey(targets[preferred]); key != "" {
-			requiredNodes = map[string]struct{}{key: {}}
-		}
+	if u.aliasPlan && src.knownSize && src.size > 0 && u.opts.chunkSize > 0 && len(targets) > 0 {
+		// Only nodes with uncommitted chunks need a healthy primary route for
+		// this transfer. Keep all their sibling aliases, but don't probe or
+		// await nodes whose scheduled chunks are already committed.
+		requiredNodes = scheduledPendingNodeKeys(u, src, targets)
 	}
 	unique := make([]uploadRouteTarget, 0, len(targets))
 	seen := make(map[string]struct{}, len(targets))
