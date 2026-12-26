@@ -173,9 +173,11 @@ func archiveRootName(absPath string) string {
 	}
 
 	// This is one tar path component, even when the archive was created on
-	// Windows. Replacing both separators keeps extraction safe on every OS.
+	// Windows. Percent-escape ambiguous characters so distinct Unix names
+	// remain distinct when extracted on every supported OS.
 	name = strings.ReplaceAll(name, "/", "_")
-	name = strings.ReplaceAll(name, `\`, "_")
+	name = strings.ReplaceAll(name, "%", "%25")
+	name = strings.ReplaceAll(name, `\`, "%5C")
 	name = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
 			return -1
@@ -187,6 +189,15 @@ func archiveRootName(absPath string) string {
 		return "root"
 	}
 	return name
+}
+
+func archivePathComponents(rel string) string {
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	for i, part := range parts {
+		part = strings.ReplaceAll(part, "%", "%25")
+		parts[i] = strings.ReplaceAll(part, `\`, "%5C")
+	}
+	return strings.Join(parts, "/")
 }
 
 func waitForArchiveProducer(done <-chan struct{}, grace time.Duration) {
@@ -359,13 +370,7 @@ func buildArchiveHeader(spec archivePathSpec, filePath string, entry fs.DirEntry
 	}
 	header.Name = spec.rootName
 	if rel != "." {
-		rel = filepath.ToSlash(rel)
-		// A literal backslash on Unix could alias a different entry or a
-		// parent component when extracted on Windows. Do not silently rename it.
-		if strings.ContainsRune(rel, '\\') {
-			return nil, nil, fmt.Errorf("ambiguous backslash in archive path %q", filePath)
-		}
-		header.Name = path.Join(spec.rootName, rel)
+		header.Name = path.Join(spec.rootName, archivePathComponents(rel))
 	}
 	if info.IsDir() && !strings.HasSuffix(header.Name, "/") {
 		header.Name += "/"

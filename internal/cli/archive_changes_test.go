@@ -144,24 +144,37 @@ func TestArchiveAmbiguousNames(t *testing.T) {
 	dir := t.TempDir()
 	first := filepath.Join(dir, `a\b`)
 	second := filepath.Join(dir, "a_b")
-	for _, name := range []string{first, second} {
+	percent := filepath.Join(dir, "a%5Cb")
+	for _, name := range []string{first, second, percent} {
 		requireNoError(t, os.WriteFile(name, []byte(name), 0600), "fixture: %v")
-	}
-	if _, err := prepareArchivePaths([]string{first, second}); err == nil {
-		t.Fatal("root names collide after normalization")
 	}
 	requireNoError(t, os.Mkdir(filepath.Join(dir, "a"), 0700), "dir: %v")
 	requireNoError(t, os.WriteFile(filepath.Join(dir, "a", "b"), []byte("other"), 0600), "fixture: %v")
 	for _, queued := range []bool{false, true} {
-		w := tar.NewWriter(io.Discard)
+		var output bytes.Buffer
+		w := tar.NewWriter(&output)
 		var err error
 		if queued {
 			err = writeTarPathPrefetched(t.Context(), w, dir, "root", archivePrefetchPolicy{workers: 2, maxFileBytes: 1024})
 		} else {
 			err = writeTarPathSequential(t.Context(), w, dir, "root")
 		}
-		if err == nil || !strings.Contains(err.Error(), "ambiguous backslash") {
-			t.Fatalf("queued=%t: ambiguous paths accepted: %v", queued, err)
+		requireNoError(t, err, "archive")
+		requireNoError(t, w.Close(), "close archive")
+		reader := tar.NewReader(&output)
+		entries := make(map[string]bool)
+		for {
+			header, readErr := reader.Next()
+			if readErr == io.EOF {
+				break
+			}
+			requireNoError(t, readErr, "read archive")
+			entries[header.Name] = true
+		}
+		for _, want := range []string{"root/", "root/a%5Cb", "root/a_b", "root/a%255Cb", "root/a/", "root/a/b"} {
+			if !entries[want] {
+				t.Errorf("queued=%t: missing archive entry %q", queued, want)
+			}
 		}
 	}
 }
