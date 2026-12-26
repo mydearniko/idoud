@@ -168,7 +168,7 @@ type sourceFile struct {
 	preparedPublicURL       string
 	displayName             string
 	fromStdin               bool
-	archive                 bool
+	archive                 *archiveReport
 	input                   *uploadInput
 	committedChunks         map[int64]struct{}
 	committedMu             sync.Mutex

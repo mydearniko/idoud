@@ -50,14 +50,12 @@ func TestExpandArchivePathPatternsForWindowsShells(t *testing.T) {
 
 	}
 	pattern := filepath.Join(parent, "*.txt")
-	expanded, err := expandArchivePathPatterns([]string{pattern}, true)
-	requireNoError(t, err, "")
+	expanded := expandArchivePathPatterns([]string{pattern}, true)
 
 	want := []string{filepath.Join(parent, "alpha.txt"), filepath.Join(parent, "beta.txt")}
 	failIf(t, len(expanded) != len(want) || expanded[0] != want[0] || expanded[1] != want[1], "expanded=%q, want %q", expanded, want)
 
-	unexpanded, err := expandArchivePathPatterns([]string{pattern}, false)
-	requireNoError(t, err, "")
+	unexpanded := expandArchivePathPatterns([]string{pattern}, false)
 
 	failIf(t, len(unexpanded) != 1 || unexpanded[0] != pattern, "unexpanded=%q, want literal pattern %q", unexpanded, pattern)
 }
@@ -196,7 +194,7 @@ func TestArchiveSourceMultiplePathsHonorsExplicitName(t *testing.T) {
 	}
 }
 
-func TestArchiveSourceRejectsCollidingTopLevelNames(t *testing.T) {
+func TestArchiveSourceKeepsCollidingTopLevelNames(t *testing.T) {
 	parent := t.TempDir()
 	firstPath := filepath.Join(parent, "one", "same.txt")
 	secondPath := filepath.Join(parent, "two", "same.txt")
@@ -205,26 +203,48 @@ func TestArchiveSourceRejectsCollidingTopLevelNames(t *testing.T) {
 	requireNoError(t, os.WriteFile(firstPath, []byte("1"), 0o600), "")
 	requireNoError(t, os.WriteFile(secondPath, []byte("2"), 0o600), "")
 
-	opts, filePath, err := parseFlags([]string{"-z", firstPath, secondPath})
+	reserved := filepath.Join(parent, "same.txt~2")
+	requireNoError(t, os.WriteFile(reserved, []byte("3"), 0o600), "fixture: %v")
+	opts, filePath, err := parseFlags([]string{"-z", firstPath, secondPath, reserved})
 	requireNoError(t, err, "")
 
-	if _, _, err := openSource(t.Context(), filePath, opts); err == nil || !strings.Contains(err.Error(), "both map to top-level entry") {
-		t.Fatalf("openSource error=%v, want top-level collision", err)
+	src, cleanup, err := openSource(t.Context(), filePath, opts)
+	requireNoError(t, err, "open: %v")
+	defer cleanup()
+	compressed, err := io.ReadAll(src.stream)
+	requireNoError(t, err, "archive: %v")
+	entries := readTarLZ4Entries(t, compressed)
+	for name, want := range map[string]string{"same.txt": "1", "same.txt~3": "2", "same.txt~2": "3"} {
+		if e := entries[name]; e == nil || string(e.body) != want {
+			t.Errorf("missing or overwritten entry %q", name)
+		}
+	}
+	if src.archive.renamed.count != 1 {
+		t.Fatal("rename not reported")
 	}
 }
 
-func TestArchiveSourceValidatesEveryPathBeforeStreaming(t *testing.T) {
+func TestArchiveSourceSkipsMissingOperands(t *testing.T) {
 	parent := t.TempDir()
 	firstPath := filepath.Join(parent, "present.txt")
 	requireNoError(t, os.WriteFile(firstPath, []byte("present"), 0o600), "")
 
 	missingPath := filepath.Join(parent, "missing.txt")
 
-	opts, filePath, err := parseFlags([]string{"-z", firstPath, missingPath})
+	opts, filePath, err := parseFlags([]string{"-z", missingPath, firstPath, missingPath})
 	requireNoError(t, err, "")
 
-	if _, _, err := openSource(t.Context(), filePath, opts); err == nil || !strings.Contains(err.Error(), missingPath) {
-		t.Fatalf("openSource error=%v, want missing second path", err)
+	src, cleanup, err := openSource(t.Context(), filePath, opts)
+	requireNoError(t, err, "open: %v")
+	defer cleanup()
+	compressed, err := io.ReadAll(src.stream)
+	requireNoError(t, err, "archive: %v")
+	entries := readTarLZ4Entries(t, compressed)
+	if e := entries["present.txt"]; len(entries) != 1 || e == nil || string(e.body) != "present" {
+		t.Fatal("missing paths prevented archiving the readable operand")
+	}
+	if src.archive.skipped.count != 2 || src.uploadName != multiArchiveUploadName {
+		t.Fatalf("skipped=%d uploadName=%q", src.archive.skipped.count, src.uploadName)
 	}
 }
 
@@ -282,7 +302,7 @@ func TestPrefetchedTarMatchesSequentialTar(t *testing.T) {
 	}
 }
 
-func TestArchiveSlotRejectsShortReadAfterReuse(t *testing.T) {
+func TestArchiveSlotShorterFileAfterReuse(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "payload")
 	var slot archiveSlot
 	requireNoError(t, os.WriteFile(file, []byte("first"), 0600), "")
@@ -290,8 +310,9 @@ func TestArchiveSlotRejectsShortReadAfterReuse(t *testing.T) {
 	requireNoError(t, err, "stat: %v")
 	requireNoError(t, slot.read(file, info, 8), "")
 	requireNoError(t, os.WriteFile(file, []byte("no"), 0600), "")
-	if err := slot.read(file, info, 8); !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Fatalf("expected short read instead of stale data, got %v", err)
+	requireNoError(t, slot.read(file, info, 8), "reread: %v")
+	if string(slot.data) != "no" || slot.warning == nil {
+		t.Fatalf("reused slot: data=%q, warning=%v", slot.data, slot.warning)
 	}
 }
 

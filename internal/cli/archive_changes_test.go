@@ -3,7 +3,9 @@ package cli
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -29,14 +31,35 @@ func TestArchiveDoesNotRoundMtimeIntoFuture(t *testing.T) {
 	}
 }
 
+func packTestArchive(ctx context.Context, plan *archivePlan, dst io.Writer, queued bool) error {
+	w := tar.NewWriter(dst)
+	var err error
+	if queued {
+		err = writeTarPathsPrefetched(ctx, w, plan, archivePrefetchPolicy{workers: 1, maxFileBytes: 4 * archiveCopyBufferSize})
+	} else {
+		err = writeTarPathsSequential(ctx, w, plan)
+	}
+	if err != nil {
+		return err
+	}
+	return w.Close()
+}
+
 func TestArchiveChangedBeforeRead(t *testing.T) {
 	for _, change := range []string{"append", "truncate", "replace", "rewrite", "remove", "symlink"} {
 		t.Run(change, func(t *testing.T) {
-			name := filepath.Join(t.TempDir(), "data")
+			dir := t.TempDir()
+			name := filepath.Join(dir, "data")
+			next := filepath.Join(dir, "next")
 			requireNoError(t, os.WriteFile(name, []byte("old"), 0600), "fixture: %v")
-			specs, err := prepareArchivePaths([]string{name})
-			requireNoError(t, err, "plan: %v")
-			info := specs[0].initial
+			requireNoError(t, os.WriteFile(next, []byte("intact"), 0600), "fixture: %v")
+			plans := make([]*archivePlan, 2)
+			for i := range plans {
+				plan, err := prepareArchivePaths([]string{name, next})
+				requireNoError(t, err, "plan: %v")
+				plans[i] = plan
+			}
+			info := plans[0].paths[0].initial
 			switch change {
 			case "append":
 				requireNoError(t, os.WriteFile(name, []byte("old+new"), 0600), "grow: %v")
@@ -59,81 +82,131 @@ func TestArchiveChangedBeforeRead(t *testing.T) {
 					t.Skipf("symlink creation unavailable: %v", err)
 				}
 			}
-			if err := new(archiveSlot).read(name, info, 8); err == nil {
-				t.Error("prefetch accepted a changed file")
-			}
-			writer := tar.NewWriter(io.Discard)
-			requireNoError(t, writer.WriteHeader(&tar.Header{Name: "data", Size: info.Size()}), "header: %v")
-			if err := writeArchiveFileDirect(t.Context(), writer, name, info, make([]byte, 8)); err == nil {
-				t.Error("direct reader accepted a changed file")
-			}
-			if err := writeTarPathsSequential(t.Context(), tar.NewWriter(io.Discard), specs); err == nil {
-				t.Error("walk accepted a changed operand")
-			}
-			policy := archivePrefetchPolicy{workers: 1, maxFileBytes: 8}
-			if err := writeTarPathsPrefetched(t.Context(), tar.NewWriter(io.Discard), specs, policy); err == nil {
-				t.Error("queued walk accepted a changed operand")
+			want, keep := map[string]string{"append": "old+new", "truncate": "", "rewrite": "new"}[change]
+			for i, plan := range plans {
+				var dst bytes.Buffer
+				requireNoError(t, packTestArchive(t.Context(), plan, &dst, i == 1), "pack: %v")
+				tr := tar.NewReader(&dst)
+				if keep {
+					assertTarFile(t, tr, "data", []byte(want))
+					if plan.report.changed.count != 1 || plan.report.skipped.count != 0 {
+						t.Fatal("expected a changed file, not a skipped file")
+					}
+				} else if plan.report.skipped.count != 1 {
+					t.Fatal("missing or replaced file was not reported")
+				}
+				assertTarFile(t, tr, "next", []byte("intact"))
 			}
 		})
 	}
 }
 
-// Change the input synchronously from the output writer, without depending
-// on goroutine timing or a particular filesystem timestamp resolution.
-type appendDuringTarWrite struct {
-	name string
-	grew bool
+func assertTarFile(t *testing.T, tr *tar.Reader, name string, want []byte) {
+	t.Helper()
+	h, err := tr.Next()
+	requireNoError(t, err, "next file: %v")
+	data, err := io.ReadAll(tr)
+	requireNoError(t, err, "read file: %v")
+	if h.Name != name || !bytes.Equal(data, want) {
+		t.Fatalf("got %q (%d bytes), want %q (%d bytes) with exact contents", h.Name, len(data), name, len(want))
+	}
 }
 
-func (w *appendDuringTarWrite) Write(data []byte) (int, error) {
-	if !w.grew && string(data) == "abcd" {
-		w.grew = true
-		if err := os.Truncate(w.name, 16); err != nil {
+// Mutate the source synchronously once its header and first buffer are
+// committed, without depending on goroutine timing or filesystem clocks.
+type archiveMutationSink struct {
+	bytes.Buffer
+	mutate func() error
+}
+
+func (w *archiveMutationSink) Write(data []byte) (int, error) {
+	if w.mutate != nil && len(data) == archiveCopyBufferSize {
+		if err := w.mutate(); err != nil {
 			return 0, err
 		}
+		w.mutate = nil
 	}
-	return len(data), nil
+	return w.Buffer.Write(data)
 }
 
-func TestArchiveGrowthDuringDirectCopy(t *testing.T) {
-	name := filepath.Join(t.TempDir(), "data")
-	requireNoError(t, os.WriteFile(name, []byte("abcdefgh"), 0600), "fixture: %v")
-	info, err := os.Lstat(name)
-	requireNoError(t, err, "stat: %v")
-	sink := &appendDuringTarWrite{name: name}
-	w := tar.NewWriter(sink)
-	requireNoError(t, w.WriteHeader(&tar.Header{Name: "data", Size: info.Size()}), "header: %v")
-	err = writeArchiveFileDirect(t.Context(), w, name, info, make([]byte, 4))
-	if !sink.grew || err == nil || !strings.Contains(err.Error(), "changed while archiving") {
-		t.Fatalf("append during copy: grew=%t err=%v", sink.grew, err)
-	}
-}
-
-type truncateAfterPrefix struct {
-	name string
-}
-
-func (w *truncateAfterPrefix) Write(p []byte) (int, error) {
-	if w.name != "" && len(p) >= archiveCopyBufferSize {
-		if err := os.Truncate(w.name, archiveCopyBufferSize); err != nil {
-			return 0, err
+func TestArchiveFailsOnBrokenOutputOrNoEntries(t *testing.T) {
+	for _, queued := range []bool{false, true} {
+		name := filepath.Join(t.TempDir(), "only")
+		requireNoError(t, os.WriteFile(name, []byte("data"), 0600), "fixture: %v")
+		plan, err := prepareArchivePaths([]string{name})
+		requireNoError(t, err, "plan: %v")
+		r, w := io.Pipe()
+		requireNoError(t, r.Close(), "close reader: %v")
+		err = packTestArchive(t.Context(), plan, w, queued)
+		_ = w.Close()
+		if !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("header output failure became a file warning: %v", err)
 		}
-		w.name = ""
+		requireNoError(t, os.Remove(name), "remove: %v")
+		if err := packTestArchive(t.Context(), plan, io.Discard, queued); err == nil || !strings.Contains(err.Error(), "only") {
+			t.Fatalf("expected a diagnostic instead of an empty archive: %v", err)
+		}
 	}
-	return len(p), nil
 }
 
-func TestArchiveTruncatedAfterPrefetch(t *testing.T) {
-	name := filepath.Join(t.TempDir(), "data")
-	requireNoError(t, os.WriteFile(name, nil, 0600), "fixture: %v")
-	requireNoError(t, os.Truncate(name, 2*archiveCopyBufferSize), "size: %v")
-	paths, err := prepareArchivePaths([]string{name})
-	requireNoError(t, err, "prepare: %v")
-	sink := &truncateAfterPrefix{name: name}
-	policy := archivePrefetchPolicy{workers: 1, maxFileBytes: 2 * archiveCopyBufferSize}
-	err = writeTarPathsPrefetched(t.Context(), tar.NewWriter(sink), paths, policy)
-	if sink.name != "" || !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Fatalf("truncation after prefix: triggered=%t err=%v", sink.name == "", err)
+func TestArchiveLiveFileCopy(t *testing.T) {
+	for _, queued := range []bool{false, true} {
+		for _, change := range []string{"grow", "shrink", "output failure", "cancel"} {
+			t.Run(fmt.Sprintf("%s/queued=%t", change, queued), func(t *testing.T) {
+				dir := t.TempDir()
+				name := filepath.Join(dir, "wrangler-2026-12-02_18-35-08_388.log")
+				next := filepath.Join(dir, "next")
+				data := bytes.Repeat([]byte{0xab}, 2*archiveCopyBufferSize+37)
+				requireNoError(t, os.WriteFile(name, data, 0600), "file: %v")
+				requireNoError(t, os.WriteFile(next, []byte("intact"), 0600), "file: %v")
+				plan, err := prepareArchivePaths([]string{name, next})
+				requireNoError(t, err, "plan: %v")
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				const cut = archiveCopyBufferSize + 19
+				sink := &archiveMutationSink{mutate: func() error {
+					switch change {
+					case "grow":
+						return os.Truncate(name, int64(len(data)+11))
+					case "shrink":
+						return os.Truncate(name, cut)
+					case "cancel":
+						cancel()
+						return nil
+					default:
+						return io.ErrClosedPipe
+					}
+				}}
+				err = packTestArchive(ctx, plan, sink, queued)
+				if change == "output failure" || change == "cancel" {
+					want := io.ErrClosedPipe
+					if change == "cancel" {
+						want = context.Canceled
+					}
+					if !errors.Is(err, want) {
+						t.Fatalf("got %v, want %v", err, want)
+					}
+					return
+				}
+				requireNoError(t, err, "pack: %v")
+				var warnings bytes.Buffer
+				plan.report.print(&warnings)
+				if change == "shrink" {
+					clear(data[cut:])
+					if plan.report.partial.count != 1 || !strings.Contains(warnings.String(), fmt.Sprintf("zero-filled %d", len(data)-cut)) {
+						t.Fatalf("missing partial-file warning: %s", &warnings)
+					}
+				} else if plan.report.changed.count != 1 || plan.report.partial.count != 0 {
+					t.Fatalf("expected a growth warning: %s", &warnings)
+				}
+				tr := tar.NewReader(&sink.Buffer)
+				assertTarFile(t, tr, filepath.Base(name), data)
+				assertTarFile(t, tr, "next", []byte("intact"))
+				if _, err := tr.Next(); err != io.EOF {
+					t.Fatalf("end of tar: %v", err)
+				}
+			})
+		}
 	}
 }
 

@@ -161,8 +161,8 @@ its existing `--verbose` meaning.
   Bzip2, and LZ4 (for example `.tar.lz4`); unknown binary data safely falls
   back to `.bin`. Supplying an extension skips inspection entirely.
   For unknown-size input the first byte of the next part lets the CLI send
-  the preceding part. It does not wait for two full parts. A read error
-  from stdin or the archive producer stops the upload without a link.
+  the preceding part. It does not wait for two full parts. A stdin read error
+  or a failure writing the archive stream stops the upload without a link.
   Redirected regular files start at the current input position, including
   for type detection. On Linux, an idle pipe does not block cancellation or
   keep the CLI waiting after a permanent upload error.
@@ -173,18 +173,25 @@ its existing `--verbose` meaning.
   native shell passes them through. Operands become top-level tar entries in
   argument order. A single operand names the upload after that path, while
   multiple operands default to `archive.tar.lz4`.
-  Absolute source paths are never stored in the tar, symlinks are preserved
-  rather than followed, and conflicting top-level names are rejected before an
-  upload starts. LZ4 compression runs concurrently across the available CPU
+  Absolute source paths are never stored in the tar. Symlinks are preserved
+  rather than followed. Duplicate top-level names receive a free suffix
+  (`~2`, `~3`, ...). LZ4 compression runs concurrently across the available CPU
   capacity. The CLI reads files ahead in parallel, including files smaller
   than 64 KiB, and reuses their buffers in tar order. Larger files that do
   not fit a buffer stream directly. Read-ahead scales down with available
   memory and switches to sequential reads on very-low-memory systems.
-  If a regular file changes size or modification time, or is replaced between
-  inspection and reading, the upload stops rather than returning a partial
-  archive. This is not a filesystem snapshot. In stored entry names (top-level
-  and nested), a literal `\` becomes `%5C`, and the sequences `%25`, `%5C`,
-  `%5c` become `%2525`, `%255C`, `%255c`, so distinct names such as `a\b`,
+- `-z` archives live trees on a best-effort basis, not as a filesystem snapshot.
+  Missing, inaccessible or replaced inputs and sockets are skipped. A growing
+  file is read up to its size at open; changes during the read can leave a mix
+  of versions. If reading stops early, only the bytes read are stored when the
+  header is still pending. Once a tar header has been sent, the missing tail
+  must be filled with zeros to keep subsequent entries readable. Check stderr
+  for counts and up to ten examples each of skipped, changed, partial and
+  renamed entries. A successful upload means the archive was transferred, not
+  that every file is intact. If no entry can be archived, the command fails.
+- In stored entry names (top-level and nested), a literal `\` becomes `%5C`,
+  and the sequences `%25`, `%5C`, `%5c` become `%2525`, `%255C`, `%255c`,
+  so distinct names such as `a\b`,
   `a_b`, and `a%5Cb` extract as different files. Ordinary `%` is kept as-is
   (`100%` and `file%20ok` extract unchanged), as are `/` separators and `.`/`..`
   path segments. On Unix, relative symlink targets that stay inside the

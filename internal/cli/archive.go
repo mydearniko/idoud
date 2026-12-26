@@ -3,6 +3,7 @@ package cli
 import (
 	"archive/tar"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -26,6 +27,11 @@ const (
 	multiArchiveUploadName      = "archive.tar.lz4"
 )
 
+type archivePlan struct {
+	paths  []archivePathSpec
+	report archiveReport
+}
+
 type archivePathSpec struct {
 	inputPath string
 	absPath   string
@@ -34,19 +40,16 @@ type archivePathSpec struct {
 }
 
 func openArchiveSources(sourcePaths []string, opts options) (*sourceFile, func(), error) {
-	expandedPaths, err := expandArchivePathPatterns(sourcePaths, runtime.GOOS == "windows")
-	if err != nil {
-		return nil, nil, err
-	}
-	paths, err := prepareArchivePaths(expandedPaths)
+	expandedPaths := expandArchivePathPatterns(sourcePaths, runtime.GOOS == "windows")
+	plan, err := prepareArchivePaths(expandedPaths)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	uploadName := opts.nameOverride
 	if strings.TrimSpace(uploadName) == "" {
-		if len(paths) == 1 {
-			uploadName = sanitizeFilename(paths[0].rootName) + ".tar.lz4"
+		if len(expandedPaths) == 1 {
+			uploadName = sanitizeFilename(plan.paths[0].rootName) + ".tar.lz4"
 		} else {
 			uploadName = multiArchiveUploadName
 		}
@@ -68,12 +71,12 @@ func openArchiveSources(sourcePaths []string, opts options) (*sourceFile, func()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		err := writeTarLZ4Paths(archiveCtx, writer, paths)
+		err := writeTarLZ4Paths(archiveCtx, writer, plan)
 		_ = writer.CloseWithError(err)
 	}()
-	displayName := paths[0].inputPath
-	if len(paths) > 1 {
-		displayName = fmt.Sprintf("%d paths", len(paths))
+	displayName := plan.paths[0].inputPath
+	if len(plan.paths) > 1 {
+		displayName = fmt.Sprintf("%d paths", len(plan.paths))
 	}
 
 	src := &sourceFile{
@@ -87,7 +90,7 @@ func openArchiveSources(sourcePaths []string, opts options) (*sourceFile, func()
 		uploadURLs:              uploadURLs,
 		uploadURLParsedByServer: uploadParsed,
 		displayName:             displayName,
-		archive:                 true,
+		archive:                 &plan.report,
 	}
 
 	var cleanupOnce sync.Once
@@ -101,9 +104,9 @@ func openArchiveSources(sourcePaths []string, opts options) (*sourceFile, func()
 	return src, cleanup, nil
 }
 
-func expandArchivePathPatterns(sourcePaths []string, expandWildcards bool) ([]string, error) {
+func expandArchivePathPatterns(sourcePaths []string, expandWildcards bool) []string {
 	if !expandWildcards {
-		return append([]string(nil), sourcePaths...), nil
+		return sourcePaths
 	}
 
 	expanded := make([]string, 0, len(sourcePaths))
@@ -116,54 +119,72 @@ func expandArchivePathPatterns(sourcePaths []string, expandWildcards bool) ([]st
 			continue
 		}
 		matches, err := filepath.Glob(sourcePath)
-		if err != nil {
-			return nil, fmt.Errorf("invalid archive path pattern %q: %w", sourcePath, err)
-		}
-		if len(matches) == 0 {
-			// Preserve the original token so the normal stat error identifies the
-			// unmatched operand instead of silently creating an empty archive.
+		if err != nil || len(matches) == 0 {
+			// Let the per-operand stat report this without losing other matches.
 			expanded = append(expanded, sourcePath)
 			continue
 		}
 		expanded = append(expanded, matches...)
 	}
-	return expanded, nil
+	return expanded
 }
 
-func prepareArchivePaths(sourcePaths []string) ([]archivePathSpec, error) {
+func prepareArchivePaths(sourcePaths []string) (*archivePlan, error) {
 	if len(sourcePaths) == 0 {
 		return nil, errMissingInput
 	}
 
-	paths := make([]archivePathSpec, 0, len(sourcePaths))
-	rootOwners := make(map[string]string, len(sourcePaths))
+	plan := &archivePlan{paths: make([]archivePathSpec, 0, len(sourcePaths))}
+	rootNames := make(map[string]int, len(sourcePaths))
 	for _, sourcePath := range sourcePaths {
 		absPath, err := filepath.Abs(sourcePath)
 		if err != nil {
-			return nil, fmt.Errorf("resolve archive path %q failed: %w", sourcePath, err)
+			plan.report.skipped.add(sourcePath, err)
+			continue
 		}
 		absPath = filepath.Clean(absPath)
 		info, err := os.Lstat(absPath)
 		if err != nil {
-			return nil, fmt.Errorf("archive path stat failed for %q: %w", sourcePath, err)
+			plan.report.skipped.add(sourcePath, err)
+			continue
 		}
 		if info.Mode()&os.ModeSocket != 0 {
-			return nil, fmt.Errorf("cannot archive socket %q", sourcePath)
+			plan.report.skipped.add(sourcePath, errArchiveSocket)
+			continue
 		}
 
 		rootName := archiveRootName(absPath)
-		if previous, exists := rootOwners[rootName]; exists {
-			return nil, fmt.Errorf("archive paths %q and %q both map to top-level entry %q", previous, sourcePath, rootName)
-		}
-		rootOwners[rootName] = sourcePath
-		paths = append(paths, archivePathSpec{
+		rootNames[rootName] = 0
+		plan.paths = append(plan.paths, archivePathSpec{
 			inputPath: sourcePath,
 			absPath:   absPath,
 			rootName:  rootName,
 			initial:   info,
 		})
 	}
-	return paths, nil
+	if len(plan.paths) == 0 {
+		return nil, plan.report.emptyError()
+	}
+	// Reserve all original names before assigning suffixes to duplicates.
+	for i := range plan.paths {
+		spec := &plan.paths[i]
+		base := spec.rootName
+		rootNames[base]++
+		if rootNames[base] == 1 {
+			continue
+		}
+		for {
+			name := fmt.Sprintf("%s~%d", base, rootNames[base])
+			if _, taken := rootNames[name]; !taken {
+				spec.rootName = name
+				rootNames[name] = 1
+				plan.report.renamed.add(spec.inputPath, fmt.Errorf("stored as %q", name))
+				break
+			}
+			rootNames[base]++
+		}
+	}
+	return plan, nil
 }
 
 func archiveRootName(absPath string) string {
@@ -242,11 +263,11 @@ func waitForArchiveProducer(done <-chan struct{}, grace time.Duration) {
 	}
 }
 
-func writeTarLZ4Paths(ctx context.Context, dst io.Writer, paths []archivePathSpec) error {
+func writeTarLZ4Paths(ctx context.Context, dst io.Writer, plan *archivePlan) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if len(paths) == 0 {
+	if len(plan.paths) == 0 {
 		return errMissingInput
 	}
 	lz4Writer := lz4.NewWriter(dst)
@@ -261,7 +282,7 @@ func writeTarLZ4Paths(ctx context.Context, dst io.Writer, paths []archivePathSpe
 	}
 
 	tarWriter := tar.NewWriter(lz4Writer)
-	walkErr := writeTarPaths(ctx, tarWriter, paths)
+	walkErr := writeTarPaths(ctx, tarWriter, plan)
 	if walkErr != nil {
 		// Concurrent LZ4 may still have compressed blocks queued. Drain those
 		// asynchronously after cancellation so CLI shutdown never waits for the
@@ -340,57 +361,63 @@ func automaticArchivePrefetchPolicy(available int64, gomaxprocs int) archivePref
 	return archivePrefetchPolicy{workers: workers, maxFileBytes: maxFileBytes}
 }
 
-func writeTarPaths(ctx context.Context, tarWriter *tar.Writer, paths []archivePathSpec) error {
-	if len(paths) == 0 {
+func writeTarPaths(ctx context.Context, tarWriter *tar.Writer, plan *archivePlan) error {
+	if len(plan.paths) == 0 {
 		return errMissingInput
 	}
 	policy := automaticArchivePrefetchPolicy(streamMemoryAvailable(), runtime.GOMAXPROCS(0))
 	if policy.workers <= 0 || policy.maxFileBytes < archiveMinSlotBytes {
-		return writeTarPathsSequential(ctx, tarWriter, paths)
+		return writeTarPathsSequential(ctx, tarWriter, plan)
 	}
-	return writeTarPathsPrefetched(ctx, tarWriter, paths, policy)
+	return writeTarPathsPrefetched(ctx, tarWriter, plan, policy)
 }
 
 func writeTarPathPrefetched(ctx context.Context, tarWriter *tar.Writer, sourcePath, rootName string, policy archivePrefetchPolicy) error {
-	return writeTarPathsPrefetched(ctx, tarWriter, []archivePathSpec{{absPath: sourcePath, rootName: rootName}}, policy)
+	plan := &archivePlan{paths: []archivePathSpec{{absPath: sourcePath, rootName: rootName}}}
+	return writeTarPathsPrefetched(ctx, tarWriter, plan, policy)
 }
+
+var (
+	errArchiveSocket   = errors.New("socket has no tar representation")
+	errArchiveReplaced = errors.New("file replaced while archiving")
+	errArchiveChanged  = errors.New("size or modification time changed while archiving")
+)
 
 // Only regular entries need a content read. Keep their original metadata
 // with the header, even if a queue separates the walk from the read.
 func buildArchiveHeader(spec archivePathSpec, filePath string, entry fs.DirEntry) (*tar.Header, fs.FileInfo, error) {
 	info, err := entry.Info()
 	if err != nil {
-		return nil, nil, fmt.Errorf("stat %q: %w", filePath, err)
+		return nil, nil, err
 	}
-	if filePath == spec.absPath && spec.initial != nil {
-		if err := checkArchiveFile(filePath, spec.initial, info); err != nil {
-			return nil, nil, err
-		}
+	if entry.IsDir() != info.IsDir() {
+		return nil, nil, errArchiveReplaced
+	}
+	if filePath == spec.absPath && spec.initial != nil && !sameArchiveFile(spec.initial, info) {
+		return nil, nil, errArchiveReplaced
 	}
 	if info.Mode()&os.ModeSocket != 0 {
-		// Sockets have no persistent payload and are not representable in a
-		// portable tar archive. This matches conventional tar behavior.
-		return nil, nil, nil
+		return nil, nil, errArchiveSocket
 	}
 
 	linkTarget := ""
 	if info.Mode()&os.ModeSymlink != 0 {
 		linkTarget, err = os.Readlink(filePath)
 		if err != nil {
-			return nil, nil, fmt.Errorf("read symlink %q: %w", filePath, err)
+			return nil, nil, err
 		}
 		linkTarget = archiveSymlinkTarget(filePath, spec.absPath, linkTarget)
 	}
 	header, err := tar.FileInfoHeader(info, linkTarget)
 	if err != nil {
-		return nil, nil, fmt.Errorf("create tar header for %q: %w", filePath, err)
+		return nil, nil, err
 	}
 	// The default tar writer rounds to the nearest second, which can put
 	// newly created files in the future during immediate extraction.
 	header.ModTime = header.ModTime.Truncate(time.Second)
 	rel, err := filepath.Rel(spec.absPath, filePath)
 	if err != nil {
-		return nil, nil, fmt.Errorf("resolve archive path for %q: %w", filePath, err)
+		return nil, nil, err
 	}
 	header.Name = spec.rootName
 	if rel != "." {
@@ -402,118 +429,55 @@ func buildArchiveHeader(spec archivePathSpec, filePath string, entry fs.DirEntry
 	if !info.Mode().IsRegular() {
 		return header, nil, nil
 	}
+	if filePath == spec.absPath && spec.initial != nil {
+		// Detect changes since argument validation, not just since WalkDir.
+		return header, spec.initial, nil
+	}
 	return header, info, nil
 }
 
-func checkArchiveFile(name string, expected, actual fs.FileInfo) error {
-	if expected.Mode().Type() != actual.Mode().Type() || !os.SameFile(expected, actual) {
-		return fmt.Errorf("file %q replaced while archiving", name)
-	}
-	if expected.Mode().IsRegular() {
-		if actual.Size() < expected.Size() {
-			return fmt.Errorf("file %q shrank while archiving: %w", name, io.ErrUnexpectedEOF)
-		}
-		if actual.Size() != expected.Size() || !actual.ModTime().Equal(expected.ModTime()) {
-			return fmt.Errorf("file %q changed while archiving", name)
-		}
-	}
-	return nil
+func sameArchiveFile(expected, actual fs.FileInfo) bool {
+	return expected.Mode().Type() == actual.Mode().Type() && os.SameFile(expected, actual)
 }
 
-func openArchiveFile(name string, expected fs.FileInfo) (*os.File, error) {
-	f, err := os.OpenFile(name, archiveReadFlags, 0)
-	if err != nil {
-		return nil, fmt.Errorf("open %q while archiving: %w", name, err)
-	}
-	info, err := f.Stat()
-	if err == nil {
-		err = checkArchiveFile(name, expected, info)
-	}
-	if err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-	return f, nil
-}
-
-// Recheck the path while the original descriptor is still open. Reading
-// exactly the advertised length alone misses appends and replacements.
-func finishArchiveFile(f *os.File, expected fs.FileInfo, readErr error) error {
-	if readErr != nil {
-		_ = f.Close()
-		return fmt.Errorf("read %q while archiving: %w", f.Name(), readErr)
-	}
-	info, err := os.Lstat(f.Name())
-	closeErr := f.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return fmt.Errorf("close %q while archiving: %w", f.Name(), closeErr)
-	}
-	return checkArchiveFile(f.Name(), expected, info)
-}
-
-func writeArchiveFileDirect(ctx context.Context, tarWriter *tar.Writer, filePath string, expected fs.FileInfo, copyBuffer []byte) error {
-	file, err := openArchiveFile(filePath, expected)
-	if err != nil {
-		return err
-	}
-	return writeArchiveRest(ctx, tarWriter, file, expected, expected.Size(), copyBuffer)
-}
-
-func writeArchiveRest(ctx context.Context, tarWriter *tar.Writer, file *os.File, expected fs.FileInfo, remaining int64, copyBuffer []byte) error {
-	written, copyErr := io.CopyBuffer(tarWriter, &contextReader{
-		ctx:    ctx,
-		reader: io.LimitReader(file, remaining),
-	}, copyBuffer)
-	if copyErr == nil && written != remaining {
-		copyErr = io.ErrUnexpectedEOF
-	}
-	return finishArchiveFile(file, expected, copyErr)
-}
-
-func writeTarPathSequential(ctx context.Context, tarWriter *tar.Writer, sourcePath, rootName string) error {
-	return writeTarPathsSequential(ctx, tarWriter, []archivePathSpec{{absPath: sourcePath, rootName: rootName}})
-}
-
-func writeTarPathsSequential(ctx context.Context, tarWriter *tar.Writer, paths []archivePathSpec) error {
-	if len(paths) == 0 {
-		return errMissingInput
-	}
-	copyBuffer := make([]byte, archiveCopyBufferSize)
-	for _, archivePath := range paths {
-		if err := writeTarPathSequentialWithBuffer(ctx, tarWriter, archivePath, copyBuffer); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func writeTarPathSequentialWithBuffer(ctx context.Context, tarWriter *tar.Writer, spec archivePathSpec, copyBuffer []byte) error {
-	return filepath.WalkDir(spec.absPath, func(filePath string, entry fs.DirEntry, walkErr error) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if walkErr != nil {
-			return fmt.Errorf("walk %q: %w", filePath, walkErr)
-		}
-
-		header, regular, err := buildArchiveHeader(spec, filePath, entry)
+func (plan *archivePlan) walk(ctx context.Context, visit func(archiveOrderedEntry) error) error {
+	for _, spec := range plan.paths {
+		err := filepath.WalkDir(spec.absPath, func(name string, entry fs.DirEntry, walkErr error) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if walkErr != nil {
+				plan.report.skipped.add(name, walkErr)
+				return nil
+			}
+			header, regular, err := buildArchiveHeader(spec, name, entry)
+			if err != nil {
+				plan.report.skipped.add(name, err)
+				if entry.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			return visit(archiveOrderedEntry{filePath: name, header: header, regular: regular})
+		})
 		if err != nil {
 			return err
 		}
-		if header == nil {
-			return nil
-		}
-		if err := tarWriter.WriteHeader(header); err != nil {
-			return fmt.Errorf("write tar header for %q: %w", filePath, err)
-		}
-		if regular == nil {
-			return nil
-		}
-		return writeArchiveFileDirect(ctx, tarWriter, filePath, regular, copyBuffer)
+	}
+	return nil
+}
+
+func writeTarPathSequential(ctx context.Context, tarWriter *tar.Writer, sourcePath, rootName string) error {
+	plan := &archivePlan{paths: []archivePathSpec{{absPath: sourcePath, rootName: rootName}}}
+	return writeTarPathsSequential(ctx, tarWriter, plan)
+}
+
+func writeTarPathsSequential(ctx context.Context, tarWriter *tar.Writer, plan *archivePlan) error {
+	w := archiveWriter{tar: tarWriter, report: &plan.report}
+	err := plan.walk(ctx, func(entry archiveOrderedEntry) error {
+		return w.write(ctx, entry)
 	})
+	return w.result(ctx, err)
 }
 
 type contextReader struct {

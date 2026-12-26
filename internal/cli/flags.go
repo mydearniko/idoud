@@ -516,6 +516,7 @@ USAGE
 
 INPUT
   -z, --archive              Stream one or more PATHs as a .tar.lz4 archive
+                             Skip unreadable entries; report changes on stderr
   -S, --stdin                Read stdin explicitly (piped stdin is automatic)
   -n, --name NAME            Override name; detect extension when missing
   -L, --stdin-size SIZE      Provide the expected stdin size

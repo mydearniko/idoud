@@ -30,11 +30,11 @@ func BenchmarkArchivePack(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
-			paths := []archivePathSpec{{absPath: dir, rootName: "fixture"}}
+			plan := &archivePlan{paths: []archivePathSpec{{absPath: dir, rootName: "fixture"}}}
 			b.SetBytes(int64(tc.count * tc.size))
 			b.ReportAllocs()
 			for b.Loop() {
-				if err := writeTarLZ4Paths(b.Context(), io.Discard, paths); err != nil {
+				if err := writeTarLZ4Paths(b.Context(), io.Discard, plan); err != nil {
 					b.Fatal(err)
 				}
 			}

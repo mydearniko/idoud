@@ -139,6 +139,9 @@ func (o primaryOutput) printHelp(text string) {
 }
 
 func (o primaryOutput) printSuccess(src *sourceFile, finalURL string) {
+	if src.archive != nil {
+		src.archive.print(os.Stderr)
+	}
 	switch o.mode {
 	case outputModeNone:
 		return

@@ -1499,7 +1499,7 @@ func uploadProgressSource(src *sourceFile) string {
 	switch {
 	case src == nil:
 		return "file"
-	case src.archive:
+	case src.archive != nil:
 		return "archive"
 	case src.fromStdin:
 		return "stdin"

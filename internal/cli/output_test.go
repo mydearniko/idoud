@@ -193,6 +193,35 @@ func TestRunJSONSuccess(t *testing.T) {
 	}
 }
 
+func TestRunArchiveWarningsLeaveResultIntact(t *testing.T) {
+	server := newUploadSuccessServer(t)
+	defer server.Close()
+	file := writeUploadFixture(t, "present", []byte("content"))
+	missing := filepath.Join(t.TempDir(), "missing")
+	for _, mode := range []string{"url", "json", "none"} {
+		code, stdout, stderr := captureRunOutput(t, []string{"--output", mode, "--no-progress", "--server", server.URL, "-z", missing, file})
+		if code != 0 || !strings.Contains(stderr, "missing") || !strings.Contains(stderr, "skipped=1") {
+			t.Fatalf("mode=%s exit=%d stderr=%q", mode, code, stderr)
+		}
+		want := server.URL + "/AbC123"
+		switch mode {
+		case "json":
+			result := decodeJSONEnvelope(t, stdout)
+			if !result.OK || result.Result == nil || result.Result.URL != want {
+				t.Fatalf("unexpected result %q", stdout)
+			}
+		case "url":
+			if stdout != want+"\n" {
+				t.Fatalf("unexpected stdout %q", stdout)
+			}
+		case "none":
+			if stdout != "" {
+				t.Fatalf("unexpected stdout %q", stdout)
+			}
+		}
+	}
+}
+
 func TestRunAutomaticallyUploadsPipedStdin(t *testing.T) {
 	server := newUploadSuccessServer(t)
 	defer server.Close()

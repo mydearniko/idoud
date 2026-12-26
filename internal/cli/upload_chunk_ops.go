@@ -1039,7 +1039,7 @@ type uploadReadyProof struct{ publicURL string }
 type uploadReadyProofKey struct{}
 
 func (u *uploader) confirmsSingleUpload(src *sourceFile, target uploadRouteTarget, req *http.Request, resp *http.Response, link string) bool {
-	if u.opts.speedtest || u.opts.password != "" || u.opts.downloadLimit > 0 || src.archive || target.master || target.fallback ||
+	if u.opts.speedtest || u.opts.password != "" || u.opts.downloadLimit > 0 || src.archive != nil || target.master || target.fallback ||
 		!src.knownSize || src.readerAt == nil || src.size <= 0 || src.size > u.opts.chunkSize || req.ContentLength != src.size ||
 		resp.StatusCode != http.StatusOK || resp.Request == nil || resp.Request.URL == nil || resp.Request.Response != nil {
 		return false
