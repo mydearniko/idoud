@@ -623,6 +623,9 @@ func (d *downloader) fetchDownloadPlan(ctx context.Context, ref downloadRef) (pr
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("X-Idoud-Implicit-Mirrors", "1")
+	if d.opts.password == "" && !d.opts.downloadStdout && !d.opts.parallelExplicit {
+		req.Header.Set("X-Idoud-Upload-Affinity", "1")
+	}
 	req.Header.Set(headerCacheControl, cacheControlNoStoreNoCache)
 	if d.opts.password != "" {
 		req.Header.Set(headerDownloadPassword, d.opts.password)
@@ -783,6 +786,11 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 	// digest proves the saved bytes, not which remote version they came from.
 	canResume := state.Version == 1 && state.FileID == plan.FileID && state.Size == plan.Size &&
 		state.ETag == plan.ETag && part != nil && part.Size() >= plan.Size
+	if canResume {
+		// Upload affinity only applies to a fresh full-file attempt, never
+		// to resumed batches or refetches after checkpoint verification.
+		plan.UploadNodeCycle = nil
+	}
 	flags := os.O_RDWR
 	if !canResume {
 		if part != nil {
@@ -1059,6 +1067,7 @@ func (d *downloader) runDownloadRangeBatch(
 	onComplete func(protocol.DownloadRange, string),
 ) error {
 	workers := d.downloadWorkerCount(plan, pendingRanges)
+	picker := newDownloadRangePicker(d.opts, plan, pendingRanges, workers, stalled)
 	d.rangeWorkers = workers
 	d.remaining.Store(int64(len(pendingRanges)))
 	jobs := make(chan protocol.DownloadRange)
@@ -1089,7 +1098,7 @@ func (d *downloader) runDownloadRangeBatch(
 				if !until.IsZero() && r.Index != lead {
 					waitDownloadPrimary(ctx, plan, r, probes, until)
 				}
-				digest, err := d.downloadRangeWithRetry(ctx, out, plan, r, probes)
+				digest, err := d.downloadRangeWithRetryAssigned(ctx, out, plan, &r, probes, picker)
 				if err == nil && len(pendingRanges) > 1 && r.Size >= 1<<20 {
 					err = startDownloadWriteback(out, r.Offset, r.Size)
 				}
@@ -1146,6 +1155,107 @@ sendJobs:
 	default:
 	}
 	return ctx.Err()
+}
+
+// downloadRangePicker holds two monotonic cursors over a canonical chunk
+// layout paired with the two node IDs that uploaded even and odd chunks.
+// Unclaimed indices are exactly the remaining progression terms, so claims
+// never duplicate and use O(1) memory.
+type downloadRangePicker struct {
+	mu      sync.Mutex
+	next    [2]int
+	count   int
+	nodeIDs [2]string
+}
+
+// newDownloadRangePicker enables upload-affinity claims only for a fresh,
+// non-stalled implicit-mirror disk batch on a canonical chunk layout whose
+// best eligible node tier holds exactly the two hinted physical nodes.
+// Fallback tiers are ignored here and keep their ordinary reserve priority.
+func newDownloadRangePicker(opts options, plan protocol.DownloadPlan, pending []protocol.DownloadRange, workers int, stalled bool) *downloadRangePicker {
+	if opts.parallelExplicit || opts.downloadStdout || opts.password != "" || stalled ||
+		len(plan.Ranges) != len(pending) || len(pending) <= workers || workers <= 1 ||
+		plan.Size <= 0 || plan.ChunkSize <= 0 || len(plan.UploadNodeCycle) != 2 {
+		return nil
+	}
+	nodeIDs := [2]string{strings.TrimSpace(plan.UploadNodeCycle[0]), strings.TrimSpace(plan.UploadNodeCycle[1])}
+	if nodeIDs[0] == "" || nodeIDs[1] == "" || nodeIDs[0] == nodeIDs[1] {
+		return nil
+	}
+	offset := int64(0)
+	for i, r := range plan.Ranges {
+		remaining := plan.Size - offset
+		if remaining <= 0 {
+			return nil
+		}
+		size := min(plan.ChunkSize, remaining)
+		pr := pending[i]
+		if r.Index != i || pr.Index != i || len(r.MirrorIndexes) != 0 || len(pr.MirrorIndexes) != 0 ||
+			r.Offset != offset || r.End != offset+size-1 || r.Size != size ||
+			pr.Offset != r.Offset || pr.End != r.End || pr.Size != r.Size {
+			return nil
+		}
+		offset += size
+	}
+	if offset != plan.Size {
+		return nil
+	}
+	eligible := appendEligibleDownloadMirrors(make([]int, 0, len(plan.Mirrors)), plan, protocol.DownloadRange{})
+	bestTier := downloadPreferredTier(plan, eligible)
+	if bestTier.kind != downloadTierNode {
+		return nil
+	}
+	var seen [2]bool
+	for _, idx := range eligible {
+		if downloadMirrorTierOf(plan.Mirrors[idx], idx, plan) != bestTier {
+			continue
+		}
+		switch id := strings.TrimSpace(plan.Mirrors[idx].NodeID); id {
+		case nodeIDs[0]:
+			seen[0] = true
+		case nodeIDs[1]:
+			seen[1] = true
+		default:
+			return nil
+		}
+	}
+	if !seen[0] || !seen[1] {
+		return nil
+	}
+	return &downloadRangePicker{next: [2]int{0, 1}, count: len(plan.Ranges), nodeIDs: nodeIDs}
+}
+
+// claim takes one unclaimed range for an already-reserved mirror without
+// blocking on slots: the mirror node's parity first, otherwise the lowest
+// remaining index. Master and unknown mirrors always take the lowest index.
+func (p *downloadRangePicker) claim(plan protocol.DownloadPlan, mirrorIndex int) (int, bool) {
+	parity := -1
+	mirror := plan.Mirrors[mirrorIndex]
+	if downloadMirrorTierOf(mirror, mirrorIndex, plan).kind == downloadTierNode {
+		switch id := strings.TrimSpace(mirror.NodeID); id {
+		case p.nodeIDs[0]:
+			parity = 0
+		case p.nodeIDs[1]:
+			parity = 1
+		}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if parity >= 0 && p.next[parity] < p.count {
+		idx := p.next[parity]
+		p.next[parity] += 2
+		return idx, true
+	}
+	if p.next[0] >= p.count && p.next[1] >= p.count {
+		return 0, false
+	}
+	pick := 0
+	if p.next[1] < p.next[0] {
+		pick = 1
+	}
+	idx := p.next[pick]
+	p.next[pick] += 2
+	return idx, true
 }
 
 func downloadRangeKey(r protocol.DownloadRange) string {
@@ -1488,6 +1598,13 @@ func waitDownloadPrimary(ctx context.Context, plan protocol.DownloadPlan, r prot
 }
 
 func (d *downloader) downloadRangeWithRetry(ctx context.Context, out io.WriterAt, plan protocol.DownloadPlan, r protocol.DownloadRange, probes map[string]chan struct{}) (string, error) {
+	return d.downloadRangeWithRetryAssigned(ctx, out, plan, &r, probes, nil)
+}
+
+// downloadRangeWithRetryAssigned downloads the caller's assigned range. When
+// picker is non-nil, the first successful mirror reservation replaces *assigned
+// with one claimed range that every later retry or failover keeps using.
+func (d *downloader) downloadRangeWithRetryAssigned(ctx context.Context, out io.WriterAt, plan protocol.DownloadPlan, assigned *protocol.DownloadRange, probes map[string]chan struct{}, picker *downloadRangePicker) (string, error) {
 	d.ensureRouteState()
 	if d.ui != nil {
 		d.ui.chunkStarted()
@@ -1500,6 +1617,7 @@ func (d *downloader) downloadRangeWithRetry(ctx context.Context, out io.WriterAt
 			d.ui.chunkFinished(success)
 		}
 	}()
+	r := *assigned
 	mirrorIndexes := eligibleDownloadMirrors(plan, r)
 	var lastErr error
 	for attempt := 0; attempt <= d.opts.retries; attempt++ {
@@ -1564,6 +1682,22 @@ func (d *downloader) downloadRangeWithRetry(ctx context.Context, out io.WriterAt
 			}
 			mirror := plan.Mirrors[next]
 			origin := routeOriginKey(mirror.URL)
+			if picker != nil {
+				idx, ok := picker.claim(plan, next)
+				if !ok {
+					// Release this reservation and fail rather than silently
+					// treating an unclaimed job as complete.
+					d.downloadRoutes.end(origin)
+					return "", errors.New("download range picker exhausted")
+				}
+				nextRange := plan.Ranges[idx]
+				if nextRange.PrimaryMirror != r.PrimaryMirror {
+					mirrorIndexes = eligibleDownloadMirrors(plan, nextRange)
+				}
+				r = nextRange
+				*assigned = r
+				picker = nil
+			}
 			tried[next] = struct{}{}
 			if !first {
 				if d.ui != nil {

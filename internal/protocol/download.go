@@ -1,19 +1,20 @@
 package protocol
 
 type DownloadPlan struct {
-	Version        string           `json:"version"`
-	FileID         string           `json:"fileId"`
-	FileName       string           `json:"fileName"`
-	Size           int64            `json:"size"`
-	ChunkSize      int64            `json:"chunkSize"`
-	ChunkCount     int64            `json:"chunkCount"`
-	PublicURL      string           `json:"publicUrl"`
-	DownloadURL    string           `json:"downloadUrl"`
-	ETag           string           `json:"etag"`
-	AcceptRanges   string           `json:"acceptRanges"`
-	AssignmentMode string           `json:"assignmentMode"`
-	Mirrors        []DownloadMirror `json:"mirrors"`
-	Ranges         []DownloadRange  `json:"ranges"`
+	Version         string           `json:"version"`
+	FileID          string           `json:"fileId"`
+	FileName        string           `json:"fileName"`
+	Size            int64            `json:"size"`
+	ChunkSize       int64            `json:"chunkSize"`
+	ChunkCount      int64            `json:"chunkCount"`
+	PublicURL       string           `json:"publicUrl"`
+	DownloadURL     string           `json:"downloadUrl"`
+	ETag            string           `json:"etag"`
+	AcceptRanges    string           `json:"acceptRanges"`
+	AssignmentMode  string           `json:"assignmentMode"`
+	Mirrors         []DownloadMirror `json:"mirrors"`
+	Ranges          []DownloadRange  `json:"ranges"`
+	UploadNodeCycle []string         `json:"uploadNodeCycle,omitempty"`
 }
 
 type DownloadMirror struct {
