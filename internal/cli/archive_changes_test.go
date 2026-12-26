@@ -141,39 +141,111 @@ func TestArchiveAmbiguousNames(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("requires literal backslashes in filenames")
 	}
-	dir := t.TempDir()
-	first := filepath.Join(dir, `a\b`)
-	second := filepath.Join(dir, "a_b")
-	percent := filepath.Join(dir, "a%5Cb")
-	for _, name := range []string{first, second, percent} {
-		requireNoError(t, os.WriteFile(name, []byte(name), 0600), "fixture: %v")
+	base := t.TempDir()
+	dir := filepath.Join(base, "operands")
+	requireNoError(t, os.Mkdir(dir, 0700), "dir: %v")
+
+	rootNames := []string{`a\b`, "a_b", "a%5Cb", "a%255Cb", "100%", "file%20ok"}
+	wantRoots := map[string]string{
+		`a\b`:       "a%5Cb",
+		"a_b":       "a_b",
+		"a%5Cb":     "a%255Cb",
+		"a%255Cb":   "a%25255Cb",
+		"100%":      "100%",
+		"file%20ok": "file%20ok",
 	}
-	requireNoError(t, os.Mkdir(filepath.Join(dir, "a"), 0700), "dir: %v")
-	requireNoError(t, os.WriteFile(filepath.Join(dir, "a", "b"), []byte("other"), 0600), "fixture: %v")
+	wantContent := make(map[string]string)
+	operands := make([]string, 0, len(rootNames)+1)
+	for _, name := range rootNames {
+		p := filepath.Join(dir, name)
+		content := "content of " + name
+		requireNoError(t, os.WriteFile(p, []byte(content), 0600), "fixture: %v")
+		operands = append(operands, p)
+		wantContent[wantRoots[name]] = content
+	}
+
+	tree := filepath.Join(base, "tree")
+	requireNoError(t, os.MkdirAll(filepath.Join(tree, "a"), 0700), "dir: %v")
+	requireNoError(t, os.Mkdir(filepath.Join(tree, "sub"), 0700), "dir: %v")
+	operands = append(operands, tree)
+	treeFiles := map[string]string{
+		filepath.Join("a", "b"):              "nested a/b",
+		`system-systemd\x2dcryptsetup.slice`: "systemd slice",
+		"a%5Cb":                              "percent file",
+		`a\b`:                                "backslash file",
+	}
+	for rel, content := range treeFiles {
+		requireNoError(t, os.WriteFile(filepath.Join(tree, rel), []byte(content), 0600), "fixture: %v")
+	}
+	escapedRel := map[string]string{
+		filepath.Join("a", "b"):              "a/b",
+		`system-systemd\x2dcryptsetup.slice`: `system-systemd%5Cx2dcryptsetup.slice`,
+		"a%5Cb":                              "a%255Cb",
+		`a\b`:                                "a%5Cb",
+	}
+	for rel, archived := range escapedRel {
+		wantContent["tree/"+archived] = treeFiles[rel]
+	}
+
+	links := map[string]string{
+		"link-special":                  "./a%5Cb",
+		"link-backslash":                `a\b`,
+		filepath.Join("sub", "link-up"): ".././a%5Cb",
+		"link-outside":                  "../outside%5C",
+	}
+	wantLinks := map[string]string{
+		"tree/link-special":   "./a%255Cb",
+		"tree/link-backslash": "a%5Cb",
+		"tree/sub/link-up":    ".././a%255Cb",
+		"tree/link-outside":   "../outside%5C",
+	}
+	requireNoError(t, os.WriteFile(filepath.Join(base, "outside%5C"), []byte("outside"), 0600), "fixture: %v")
+	absTarget := filepath.Join(base, "outside%5C")
+	links["link-abs"] = absTarget
+	wantLinks["tree/link-abs"] = absTarget
+	for name, target := range links {
+		requireNoError(t, os.Symlink(target, filepath.Join(tree, name)), "symlink fixture")
+	}
+
 	for _, queued := range []bool{false, true} {
+		specs, err := prepareArchivePaths(operands)
+		requireNoError(t, err, "prepare: %v")
 		var output bytes.Buffer
 		w := tar.NewWriter(&output)
-		var err error
 		if queued {
-			err = writeTarPathPrefetched(t.Context(), w, dir, "root", archivePrefetchPolicy{workers: 2, maxFileBytes: 1024})
+			err = writeTarPathsPrefetched(t.Context(), w, specs, archivePrefetchPolicy{workers: 2, maxFileBytes: 1024})
 		} else {
-			err = writeTarPathSequential(t.Context(), w, dir, "root")
+			err = writeTarPathsSequential(t.Context(), w, specs)
 		}
 		requireNoError(t, err, "archive")
 		requireNoError(t, w.Close(), "close archive")
 		reader := tar.NewReader(&output)
-		entries := make(map[string]bool)
+		gotContent := make(map[string]string)
+		gotLink := make(map[string]string)
 		for {
 			header, readErr := reader.Next()
 			if readErr == io.EOF {
 				break
 			}
 			requireNoError(t, readErr, "read archive")
-			entries[header.Name] = true
+			switch header.Typeflag {
+			case tar.TypeReg:
+				data, readErr := io.ReadAll(reader)
+				requireNoError(t, readErr, "read entry content")
+				gotContent[header.Name] = string(data)
+			case tar.TypeSymlink:
+				gotLink[header.Name] = header.Linkname
+			}
 		}
-		for _, want := range []string{"root/", "root/a%5Cb", "root/a_b", "root/a%255Cb", "root/a/", "root/a/b"} {
-			if !entries[want] {
-				t.Errorf("queued=%t: missing archive entry %q", queued, want)
+		for name, want := range wantContent {
+			if got, ok := gotContent[name]; !ok || got != want {
+				t.Errorf("queued=%t: entry %q content=%q present=%t, want %q", queued, name, got, ok, want)
+			}
+		}
+		for _, name := range []string{"tree/link-special", "tree/link-backslash", "tree/sub/link-up", "tree/link-outside", "tree/link-abs"} {
+			want := wantLinks[name]
+			if got, ok := gotLink[name]; !ok || got != want {
+				t.Errorf("queued=%t: symlink %q target=%q present=%t, want %q", queued, name, got, ok, want)
 			}
 		}
 	}

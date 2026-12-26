@@ -173,11 +173,10 @@ func archiveRootName(absPath string) string {
 	}
 
 	// This is one tar path component, even when the archive was created on
-	// Windows. Percent-escape ambiguous characters so distinct Unix names
-	// remain distinct when extracted on every supported OS.
+	// Windows. Escape backslashes and only the percent sequences that our
+	// escaping can emit, so distinct Unix names stay distinct when extracted.
 	name = strings.ReplaceAll(name, "/", "_")
-	name = strings.ReplaceAll(name, "%", "%25")
-	name = strings.ReplaceAll(name, `\`, "%5C")
+	name = escapeArchiveName(name)
 	name = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
 			return -1
@@ -191,13 +190,37 @@ func archiveRootName(absPath string) string {
 	return name
 }
 
-func archivePathComponents(rel string) string {
-	parts := strings.Split(filepath.ToSlash(rel), "/")
-	for i, part := range parts {
-		part = strings.ReplaceAll(part, "%", "%25")
-		parts[i] = strings.ReplaceAll(part, `\`, "%5C")
+var archiveNameEscaper = strings.NewReplacer(
+	"%25", "%2525",
+	"%5C", "%255C",
+	"%5c", "%255c",
+	`\`, "%5C",
+)
+
+func escapeArchiveName(name string) string {
+	if !strings.ContainsAny(name, `%\`) {
+		return name
 	}
-	return strings.Join(parts, "/")
+	return archiveNameEscaper.Replace(name)
+}
+
+func archivePathComponents(rel string) string {
+	return escapeArchiveName(filepath.ToSlash(rel))
+}
+
+// archiveSymlinkTarget escapes relative targets that stay inside the archived
+// tree so they still resolve to the escaped entry names after extraction. It
+// leaves absolute targets, targets outside the tree, and Windows links as-is,
+// and never cleans or rewrites separators, ./, or ../ in the stored target.
+func archiveSymlinkTarget(filePath, rootPath, target string) string {
+	if runtime.GOOS == "windows" || target == "" || filepath.IsAbs(target) {
+		return target
+	}
+	rel, err := filepath.Rel(rootPath, filepath.Join(filepath.Dir(filePath), target))
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return target
+	}
+	return escapeArchiveName(target)
 }
 
 func waitForArchiveProducer(done <-chan struct{}, grace time.Duration) {
@@ -356,6 +379,7 @@ func buildArchiveHeader(spec archivePathSpec, filePath string, entry fs.DirEntry
 		if err != nil {
 			return nil, nil, fmt.Errorf("read symlink %q: %w", filePath, err)
 		}
+		linkTarget = archiveSymlinkTarget(filePath, spec.absPath, linkTarget)
 	}
 	header, err := tar.FileInfoHeader(info, linkTarget)
 	if err != nil {

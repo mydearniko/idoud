@@ -182,8 +182,16 @@ its existing `--verbose` meaning.
   memory and switches to sequential reads on very-low-memory systems.
   If a regular file changes size or modification time, or is replaced between
   inspection and reading, the upload stops rather than returning a partial
-  archive. This is not a filesystem snapshot. Nested names containing literal
-  backslashes are rejected because Windows treats them as path separators.
+  archive. This is not a filesystem snapshot. In stored entry names (top-level
+  and nested), a literal `\` becomes `%5C`, and the sequences `%25`, `%5C`,
+  `%5c` become `%2525`, `%255C`, `%255c`, so distinct names such as `a\b`,
+  `a_b`, and `a%5Cb` extract as different files. Ordinary `%` is kept as-is
+  (`100%` and `file%20ok` extract unchanged), as are `/` separators and `.`/`..`
+  path segments. On Unix, relative symlink targets that stay inside the
+  archived directory get the same character escaping applied to their text
+  (without rewriting `/`, `./`, or `../`) so they resolve to the renamed
+  entries after extraction; absolute targets and targets outside that
+  directory are stored unchanged, and Windows symlink targets are unchanged.
 - Diagnostics go to stderr. Successful machine-readable output stays isolated
   on stdout.
 - Interactive terminals get a compact idoud-styled transfer display on stderr.
