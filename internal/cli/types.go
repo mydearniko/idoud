@@ -34,7 +34,7 @@ const (
 	defaultParallelChunkSize = browserChunkSize
 	defaultChunkSize         = defaultParallelChunkSize
 	// CLI uses much higher parallelism than browsers to compensate for
-	// per-chunk latency through Cloudflare and saturate high-bandwidth links.
+	// per-chunk edge latency and saturate high-bandwidth links.
 	defaultParallel              = 384
 	defaultStdinChunkSize        = defaultParallelChunkSize
 	defaultStreamInitialParallel = 64

@@ -66,11 +66,12 @@ func TestRunTextHelpDoesNotExposePrivateBoundaryTerms(t *testing.T) {
 				"-a, --update",
 				"update                 Update, or upload file ./update",
 				"-v, -V, --version",
+				"-I, --interface ADDR",
 			} {
 				failIf(t, !strings.Contains(stdout, want), "text help missing %q in %q", want, stdout)
 			}
 			assertNoPublicPrivateBoundaryTerms(t, "text help", stdout)
-			for _, hiddenFlag := range []string{"--chunk-size", "--subdomains", "--ips", "--interface", "--no-ipv6"} {
+			for _, hiddenFlag := range []string{"--chunk-size", "--subdomains", "--ips", "--no-ipv6"} {
 				failIf(t, strings.Contains(stdout, hiddenFlag), "text help exposed operator compatibility flag %q in %q", hiddenFlag, stdout)
 			}
 		})
@@ -98,6 +99,7 @@ func TestRunHelpAllIncludesEveryAdvancedOption(t *testing.T) {
 				"-F, --final-request-timeout",
 				"--finalize-recovery-timeout",
 				"-i, --ips",
+				"-I, --interface",
 				"-4, --no-ipv6",
 				"-U, --no-subdomains",
 			} {

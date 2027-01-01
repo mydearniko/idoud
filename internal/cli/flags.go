@@ -533,6 +533,7 @@ TRANSFER
   -P, --password VALUE       Protect the uploaded file
   -l, --download-limit N     Limit successful downloads
   -k, --upload-key VALUE     Explicit resumable-upload key
+  -I, --interface ADDR       Bind outgoing connections to a local address/interface
 
 DOWNLOAD
   -D, --download             Download a URL or public file ID
@@ -555,7 +556,7 @@ OTHER
   -a, --update               Install the latest idoud release
       update                 Update, or upload file ./update when it exists
   -v, -V, --version          Print version when used alone
-  -A, --help-all             Show every advanced option
+  -A, --help-all             Show all options, including advanced transfer and network controls
   -h, --help                 Show this help
 
 EXAMPLES
@@ -594,7 +595,6 @@ ADVANCED
       --download-stdout-window SIZE
                              Bounded stdout range buffer (default 512 MiB, max 1536 MiB)
   -i, --ips LIST             Pin transfer destinations to comma-separated IPs
-  -I, --interface ADDR       Bind outgoing connections to an address/interface
   -4, --no-ipv6              Use IPv4 only
   -x, --insecure             Skip TLS certificate verification
   -u, --subdomains N         Force a numbered upload-origin pool
