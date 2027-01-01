@@ -73,6 +73,61 @@ func TestKnownProgressShowsSmoothSentAndStoredTruth(t *testing.T) {
 	failIf(t, strings.Contains(line, "sent 10.0%"), "smooth progress used stored bytes for the sent bar: %q", line)
 }
 
+func TestStatuslineShowsMeasuredBottleneck(t *testing.T) {
+	ui := newProgressFormatter(120)
+	line := ui.formatProgress(transferProgressSnapshot{
+		kind:         "upload",
+		source:       "archive",
+		phase:        transferPhaseTransferring,
+		total:        1024 * 1024 * 1024,
+		transferred:  256 * 1024 * 1024,
+		rate:         50 * 1024 * 1024,
+		phaseElapsed: 4 * time.Second,
+		bottleneck:   "cpu",
+	})
+	failIf(t, !strings.Contains(line, "focus cpu"), "status line %q does not show bottleneck", line)
+}
+
+func TestProgressFitsTinyTerminals(t *testing.T) {
+	for _, width := range []int{1, 2, 3, 8, 12, 20, 32, 40, 72, 120, 240} {
+		ui := newProgressFormatter(width)
+		for _, phase := range []transferPhase{transferPhasePlanning, transferPhaseTransferring, transferPhaseFinalizing, transferPhaseSaving} {
+			line := ui.formatProgress(transferProgressSnapshot{
+				kind:          "upload",
+				source:        "stdin",
+				phase:         phase,
+				total:         -1,
+				transferred:   80 * 1024 * 1024,
+				readBytes:     120 * 1024 * 1024,
+				bodySentBytes: 96 * 1024 * 1024,
+				bottleneck:    "input",
+				phaseElapsed:  2 * time.Second,
+				tick:          3,
+			})
+			if got := visibleTerminalWidth(line); got > width {
+				t.Fatalf("width=%d phase=%d line width=%d line=%q", width, phase, got, line)
+			}
+		}
+	}
+}
+
+func TestUnknownStreamProgressNeverSplitsAmounts(t *testing.T) {
+	for _, source := range []string{"stdin", "archive"} {
+		for width := 1; width <= 32; width++ {
+			ui := newProgressFormatter(width)
+			s := transferProgressSnapshot{kind: "upload", source: source, phase: transferPhaseTransferring,
+				total: -1, readBytes: 12345678}
+			for _, sent := range []int64{0, s.readBytes} {
+				s.bodySentBytes = sent
+				line := ui.formatProgress(s)
+				if strings.Contains(line, "...") || visibleTerminalWidth(line) > width || line == "" {
+					t.Fatalf("width=%d source=%s: %q", width, source, line)
+				}
+			}
+		}
+	}
+}
+
 func TestUnknownStreamProgressNeverInventsPercentOrETA(t *testing.T) {
 	ui := newProgressFormatter(100)
 	snapshot := transferProgressSnapshot{
@@ -120,6 +175,7 @@ func TestClosedStreamShowsStorageWaitAfterEveryBodyByteWasSent(t *testing.T) {
 		bodyReadBytes: 4 * 1024,
 		bodySentBytes: 4 * 1024,
 		bodyWritten:   4 * 1024,
+		activity:      transferActivity{confirming: 1},
 		sendRate:      18.35 * 1024,
 		inFlight:      1,
 		inputClosed:   true,
@@ -136,6 +192,7 @@ func TestClosedStreamStillShowsRequestBodyWritingBeforeConfirmation(t *testing.T
 		total:         -1,
 		readBytes:     1024,
 		bodyReadBytes: 512,
+		activity:      transferActivity{sending: 1},
 		inFlight:      1,
 		inputClosed:   true,
 	})
@@ -143,10 +200,51 @@ func TestClosedStreamStillShowsRequestBodyWritingBeforeConfirmation(t *testing.T
 	if got := plainProgressState(transferProgressSnapshot{
 		phase:         transferPhaseTransferring,
 		bodyReadBytes: 512,
+		activity:      transferActivity{sending: 1},
 		inFlight:      1,
 		inputClosed:   true,
 	}); got != "writing_request_bodies" {
 		t.Fatalf("plain state=%q, want writing_request_bodies", got)
+	}
+}
+
+func TestArchiveProgressBeforeCompressedBlock(t *testing.T) {
+	ui := newProgressFormatter(120)
+	ui.source = "archive"
+	ui.total.Store(-1)
+	ui.archiveDiagnostics = &archiveDiagnostics{}
+	ui.reading.Add(1)
+	ui.setPhase(transferPhaseTransferring)
+	var rates transferRates
+	var log bytes.Buffer
+	plain := newTransferUI(transferUIConfig{enabled: true, plain: true, kind: "upload", source: "archive", writer: &log})
+	draw := plain.plainDrawer()
+	for i, tc := range []struct {
+		stage       uint32
+		text, state string
+	}{
+		{archiveScanning, "scanning archive", "scanning_archive"},
+		{archiveReading, "reading files", "reading_archive_files"},
+		{archivePacking, "packing archive", "packing_archive"},
+	} {
+		ui.archiveDiagnostics.setStage(tc.stage)
+		ui.archiveDiagnostics.entries.Add(1)
+		ui.archiveDiagnostics.readBytes.Add(1 << 20)
+		now := ui.transferStart.Add(time.Duration(i+1) * 4 * time.Second)
+		s := ui.snapshot(now, i)
+		rates.observe(now, &s)
+		line := ui.formatProgress(s)
+		if s.stalled || !strings.Contains(line, tc.text) || !strings.Contains(line, "read ") || !strings.Contains(line, "packed 0B") || strings.Contains(line, "waiting for input") {
+			t.Fatalf("archive moved without emitting a compressed block: %q, stalled=%t", line, s.stalled)
+		}
+		log.Reset()
+		draw(now, s, false)
+		if !strings.Contains(log.String(), "state="+tc.state) || !strings.Contains(log.String(), "packed_bytes=0 ") {
+			t.Fatalf("archive stage: %s", log.String())
+		}
+	}
+	if !strings.Contains(log.String(), "archive_read_bytes=3145728 archive_entries=3") {
+		t.Fatalf("raw input missing: %s", log.String())
 	}
 }
 
@@ -198,6 +296,7 @@ func TestPlanningProgressSurfacesRetries(t *testing.T) {
 
 func TestProgressETAIncludesSlowKnownInput(t *testing.T) {
 	snapshot := transferProgressSnapshot{
+		phase:        transferPhaseTransferring,
 		source:       "stdin",
 		total:        1000,
 		transferred:  500,
@@ -214,6 +313,7 @@ func TestProgressETAIncludesSlowKnownInput(t *testing.T) {
 func TestProgressETAUsesBodySendRateBeforeConfirmations(t *testing.T) {
 	snapshot := transferProgressSnapshot{
 		kind:          "upload",
+		phase:         transferPhaseTransferring,
 		source:        "file",
 		total:         100 * 1024 * 1024,
 		bodySentBytes: 40 * 1024 * 1024,
@@ -228,6 +328,7 @@ func TestProgressETAUsesBodySendRateBeforeConfirmations(t *testing.T) {
 
 func TestProgressETAKeepsProviderConfirmationLatencyFloor(t *testing.T) {
 	snapshot := transferProgressSnapshot{
+		phase:               transferPhaseTransferring,
 		source:              "file",
 		total:               32 * 1024 * 1024,
 		transferred:         30 * 1024 * 1024,
@@ -255,6 +356,66 @@ func TestProgressRateEstimatorSmoothsAndDetectsStall(t *testing.T) {
 	fatalIf(t, !stalled, "estimator did not report a confirmation stall")
 }
 
+func TestProgressSparseAdvancesAndStaleConfirmation(t *testing.T) {
+	start := time.Unix(100, 0)
+	var estimator progressRateEstimator
+	estimator.reset(start, 0)
+	for i := int64(1); i <= 3; i++ {
+		if got, stalled := estimator.observe(start.Add(time.Duration(i)*4*time.Second), i*1024); got != 256 || stalled {
+			t.Fatalf("slow advance %d rate=%f, stalled=%t", i, got, stalled)
+		}
+	}
+	s := transferProgressSnapshot{kind: "upload", phase: transferPhaseTransferring, total: 4096, transferred: 1024,
+		phaseElapsed: time.Minute, stalled: true, confirmationLatency: 5 * time.Second, inFlight: 1}
+	if eta := progressETA(s); eta != 0 {
+		t.Fatalf("old confirmation invented an ETA of %v during a stall", eta)
+	}
+}
+
+func TestProgressResumeDoesNotCountHashingAsThroughput(t *testing.T) {
+	ui := newTransferUI(transferUIConfig{enabled: true, kind: "download", total: 4000, totalChunks: 4})
+	ui.setPhase(transferPhaseTransferring)
+	var rates transferRates
+	ui.addTransferred(1000)
+	ui.verifiedRange(1000)
+	now := ui.transferStart.Add(time.Second)
+	s := ui.snapshot(now, 0)
+	rates.observe(now, &s)
+	if s.rate != 1000 || s.transferred != 2000 || confirmedAverageRate(s) != 1000 {
+		t.Fatalf("overlapping verification: %+v", s)
+	}
+	// The next plan reuses both ranges, including one written by this run.
+	ui.setPhase(transferPhasePlanning)
+	ui.setBaseline(0, 0)
+	ui.verifiedRange(1000)
+	ui.verifiedRange(1000)
+	ui.setPhase(transferPhaseTransferring)
+	ui.addTransferred(2000)
+	s = ui.snapshot(now.Add(2*time.Second), 1)
+	if s.transferred != 4000 || s.baselineBytes != 2000 || confirmedAverageRate(s) != 1000 {
+		t.Fatalf("refreshed plan lost work or counted it twice: %+v", s)
+	}
+}
+
+func TestProgressRetryWaitIsNotHistorical(t *testing.T) {
+	ui := newProgressFormatter(120)
+	s := transferProgressSnapshot{kind: "upload", phase: transferPhaseTransferring, total: 1024, transferred: 256,
+		bodySentBytes: 512, phaseElapsed: time.Minute, sendRate: 500, inFlight: 1, retries: 1, retryWaiters: 1}
+	if line := ui.formatProgress(s); !strings.Contains(line, "waiting to retry") || strings.Contains(line, "eta ~") ||
+		strings.Contains(line, "sending") || plainProgressState(s) != "retrying" {
+		t.Fatalf("paused upload: %q, %q", line, plainProgressState(s))
+	}
+	s.activity = transferActivity{requests: 1, sending: 1}
+	if line := ui.formatProgress(s); !strings.Contains(line, "sending") || plainProgressState(s) != "writing_request_bodies" {
+		t.Fatalf("unrelated wait hid an active request: %q", line)
+	}
+	s.retryWaiters = 0
+	s.activity = transferActivity{requests: 1}
+	if line := ui.formatProgress(s); !strings.Contains(line, "connecting") || plainProgressState(s) != "connecting_routes" {
+		t.Fatalf("a past retry hid connection setup: %q", line)
+	}
+}
+
 func TestTransferUIWritesStyledInformationAndCompletion(t *testing.T) {
 	var output bytes.Buffer
 	ui := newTransferUI(transferUIConfig{
@@ -271,7 +432,6 @@ func TestTransferUIWritesStyledInformationAndCompletion(t *testing.T) {
 	})
 	ui.start()
 	ui.setPlan("2 routes · 2 workers · 512B parts")
-	ui.setDestination("/tmp/stream.bin")
 	ui.setPhase(transferPhaseTransferring)
 	ui.addRead(1024)
 	ui.chunkStarted()
@@ -281,7 +441,7 @@ func TestTransferUIWritesStyledInformationAndCompletion(t *testing.T) {
 	ui.stop(true)
 
 	got := output.String()
-	for _, want := range []string{"idoud · upload · stdin stream.bin · 1.00KiB · 2 routes", "save  /tmp/stream.bin", "complete", "1.00KiB stored"} {
+	for _, want := range []string{"idoud | upload | stdin stream.bin | 1.00KiB | 2 routes", "complete", "1.00KiB stored"} {
 		failIf(t, !strings.Contains(got, want), "UI output %q does not contain %q", got, want)
 	}
 	failIf(t, strings.Contains(got, "\nstdin  ") || strings.Contains(got, "\nplan  "), "UI emitted separate source or plan headings: %q", got)
@@ -292,6 +452,7 @@ func TestTransferSummaryGainsPlanOnTheSameLine(t *testing.T) {
 	var output bytes.Buffer
 	ui := newTransferUI(transferUIConfig{
 		enabled: true,
+		unicode: true,
 		writer:  &output,
 		width:   func() int { return 140 },
 		kind:    "upload",
@@ -339,7 +500,7 @@ func TestLineProgressKeepsInteractiveLayoutWithTimestampedNewlines(t *testing.T)
 		"◆ [",
 		"100.0%",
 		"10.00MiB/10.00MiB",
-		"1/1 parts",
+		"1/1 part",
 		"✓ complete",
 	} {
 		failIf(t, !strings.Contains(got, want), "line progress output %q does not contain %q", got, want)
@@ -461,6 +622,7 @@ func TestPlainProgressReportsArchivePackingAndResumeBaseline(t *testing.T) {
 		"event=info label=\"resume\"",
 		"baseline_bytes=10485760",
 		"packed_bytes=25165824",
+		"phase=transferring state=stopped",
 		"event=complete result=failure",
 	} {
 		failIf(t, !strings.Contains(got, want), "plain archive progress %q does not contain %q", got, want)
@@ -489,9 +651,11 @@ func TestCompletionUsesEndToEndAverageNotLastConfirmationBurst(t *testing.T) {
 		total:   100 * 1024 * 1024,
 	})
 	now := time.Unix(200, 0)
-	ui.transferStart.Store(now.Add(-10 * time.Second).UnixNano())
+	ui.transferStart = now.Add(-10 * time.Second)
 	ui.transferred.Store(100 * 1024 * 1024)
-	ui.finishLine(true, 1024, now)
+	s := ui.snapshot(now, 0)
+	s.rate = 1024
+	ui.finishLine(true, s, now)
 
 	got := output.String()
 	failIf(t, !strings.Contains(got, "10.00MiB/s avg"), "completion=%q, want end-to-end 10 MiB/s average", got)
@@ -515,6 +679,22 @@ func TestNoProgressOptionDisablesRendererBeforeTTYProbe(t *testing.T) {
 	fatalIf(t, transferProgressEnabled(options{rangeReceipts: true}), "range receipts did not disable automatic progress")
 	fatalIf(t, !transferProgressEnabled(options{rangeReceipts: true, progressMode: progressModePlain}), "plain progress should remain enabled with range receipts")
 	fatalIf(t, !transferProgressEnabled(options{rangeReceipts: true, progressMode: progressModeLines}), "line progress should remain enabled with range receipts")
+}
+
+func TestUploadProgressPlanDoesNotRoundUpShortParts(t *testing.T) {
+	for _, tc := range []struct {
+		size int64
+		want string
+	}{
+		{0, "0 parts"}, {1, "1 part"}, {2048, "2 × 1.00KiB"}, {2049, "3 parts · 1.00KiB max"},
+	} {
+		ui := newProgressFormatter(160)
+		u := uploader{opts: options{chunkSize: 1024, parallel: 2}, ui: ui}
+		u.configureUploadProgress(&sourceFile{uploadName: "f", knownSize: true, size: tc.size})
+		if got := ui.formatTransferSummary(160); !strings.HasSuffix(got, tc.want) {
+			t.Fatalf("size %d: %q, want %q", tc.size, got, tc.want)
+		}
+	}
 }
 
 func TestUploadProgressParallelReportsUsefulWindow(t *testing.T) {

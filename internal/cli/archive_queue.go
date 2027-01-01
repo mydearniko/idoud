@@ -82,7 +82,8 @@ func writeTarPathsPrefetched(ctx context.Context, tarWriter *tar.Writer, plan *a
 		}
 	}()
 
-	w := archiveWriter{tar: tarWriter, report: &plan.report}
+	w := archiveWriter{tar: tarWriter, report: &plan.report, diagnostics: plan.diagnostics}
+	plan.diagnostics.setStage(archiveScanning)
 	for entry := range q.entries {
 		if err := w.write(ctx, entry); err != nil {
 			return err
@@ -90,6 +91,8 @@ func writeTarPathsPrefetched(ctx context.Context, tarWriter *tar.Writer, plan *a
 		if entry.slot != nil {
 			q.free <- entry.slot
 		}
+		plan.diagnostics.setStage(archiveScanning)
 	}
+	plan.diagnostics.setStage(archivePacking)
 	return w.result(ctx, walkErr)
 }

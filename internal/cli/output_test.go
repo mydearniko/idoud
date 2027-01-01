@@ -160,6 +160,22 @@ func TestRunJSONUsageErrorOnConflictingOutputOrder2(t *testing.T) {
 	testRunJSONUsageErrorArgs(t, []string{"--output", "none", "--json", "file.bin"})
 }
 
+func TestRunOutputAliasesOnUsageAndHelp(t *testing.T) {
+	for _, mode := range [][]string{{"-o", "json"}, {"-o=json"}, {"-output=json"}, {"--output", "JSON"}} {
+		testRunJSONUsageErrorArgs(t, append([]string{"-D"}, mode...))
+		code, stdout, stderr := captureRunOutput(t, append([]string{"--help"}, mode...))
+		if code != 0 || stderr != "" || decodeJSONEnvelope(t, stdout).Type != "help" {
+			t.Fatalf("help %v: exit %d, stdout=%q stderr=%q", mode, code, stdout, stderr)
+		}
+	}
+	for _, args := range [][]string{{"-D", "-j", "--json=false"}, {"-D", "-O", "-o=json"}, {"-D", "--", "-o=json", "extra"}} {
+		code, stdout, stderr := captureRunOutput(t, args)
+		if code != 2 || stdout != "" || !strings.Contains(stderr, "error:") {
+			t.Fatalf("%v: exit %d, stdout=%q stderr=%q, want text usage error", args, code, stdout, stderr)
+		}
+	}
+}
+
 func TestRunNameValueJsonLikeTokenDoesNotForceJSONUsageError(t *testing.T) {
 	exitCode, stdout, stderr := captureRunOutput(t, []string{"--name", "--json"})
 	failIf(t, exitCode != 2, "Run exitCode=%d, want 2", exitCode)
@@ -344,6 +360,20 @@ func TestRunJSONInputError(t *testing.T) {
 	failIf(t, payload.OK || payload.Type != "error" || payload.Error == nil, "payload=%+v, want input error payload", payload)
 	if payload.Error.Code != "input_error" {
 		t.Fatalf("error.Code=%q, want input_error", payload.Error.Code)
+	}
+}
+
+func TestRunInputErrorKeepsControlCharactersOutOfTerminal(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	name := filepath.Join(t.TempDir(), "missing\n\x1b[2J\u202e.bin")
+	code, stdout, stderr := captureRunOutput(t, []string{name})
+	if code != 1 || stdout != "" || strings.Count(stderr, "\n") != 1 || strings.ContainsAny(stderr, "\r\x1b\u202e") || !strings.Contains(stderr, "missing") {
+		t.Fatalf("unexpected input error: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	code, stdout, stderr = captureRunOutput(t, []string{"-j", name})
+	result := decodeJSONEnvelope(t, stdout)
+	if code != 1 || stderr != "" || result.Error == nil || !strings.Contains(result.Error.Detail, name) {
+		t.Fatalf("JSON lost the original path: %s", stdout)
 	}
 }
 

@@ -250,7 +250,8 @@ func (u *uploader) uploadEmptyWithRetry(ctx context.Context, src *sourceFile, ur
 			retryAfter, backpressure, route = reqErr.retryAfter, reqErr.backpressure, debugSafeRouteOrigin(reqErr.route)
 		}
 		u.logf("empty upload retry attempt=%d status=%d delay=%s retry_after=%s backpressure=%t route=%s err=%v", attempt+1, status, delay, retryAfter, backpressure, route, err)
-		if err := sleepContext(ctx, delay); err != nil {
+		u.debugRetry()
+		if err := u.ui.waitForRetry(ctx, delay); err != nil {
 			return err
 		}
 	}
@@ -360,7 +361,12 @@ func (u *uploader) retryChunkUpload(
 ) error {
 	u.debugChunkStart(chunkSize, finalChunk)
 	success := false
-	defer func() { u.debugChunkDone(chunkSize, finalChunk, success) }()
+	defer func() {
+		u.debugChunkDone(chunkSize, finalChunk, success)
+		if u.ui != nil {
+			u.ui.bodyProgress.Delete(chunkIndex)
+		}
+	}()
 
 	var lastErr error
 	var lastStatus int
@@ -432,7 +438,7 @@ func (u *uploader) retryChunkUpload(
 		u.debugRetry()
 		u.logf("chunk(%s) retry idx=%d final=%t attempt=%d status=%d delay=%s retry_after=%s backpressure=%t route=%s master_fallback=%t err=%v", mode, chunkIndex, finalChunk, attempt+1, status, delay, retryAfter, backpressure, route, u.masterFallback.Load(), err)
 		sleepStarted := time.Now()
-		sleepErr := sleepContext(ctx, delay)
+		sleepErr := u.ui.waitForRetry(ctx, delay)
 		if d, dbg := time.Since(sleepStarted), u.dbg; dbg != nil {
 			debugRecordDuration(&dbg.retrySleepNanos, &dbg.retrySleepCount, &dbg.retrySleepMaxNanos, d)
 		}
@@ -494,9 +500,9 @@ func (u *uploader) uploadPUTWithTimeout(
 	}
 	u.routeLimits.configure([]uploadRouteTarget{target})
 	var uploadBodyLease *uploadBodyLease
-	var wroteRequestAt atomic.Int64
+	ui := u.ui
+	var timing uploadRequestTiming
 	var wroteRequestMono atomic.Int64
-	var wroteHeadersAt atomic.Int64
 	var getConnAt atomic.Int64
 	var dnsStartedAt atomic.Int64
 	var tlsStartedAt atomic.Int64
@@ -556,22 +562,22 @@ func (u *uploader) uploadPUTWithTimeout(
 				}
 			},
 			WroteHeaders: func() {
-				wroteHeadersAt.CompareAndSwap(0, time.Now().UnixNano())
+				timing.headers.CompareAndSwap(0, time.Now().UnixNano())
 			},
 			WroteRequest: func(info httptrace.WroteRequestInfo) {
 				var elapsed time.Duration
 				if info.Err == nil {
 					now := time.Now()
-					if wroteRequestAt.CompareAndSwap(0, now.UnixNano()) {
+					if timing.written.CompareAndSwap(0, now.UnixNano()) {
 						wroteRequestMono.CompareAndSwap(0, monotonicNowNS())
-						if startedAt := wroteHeadersAt.Load(); startedAt > 0 && contentLength > 0 {
+						if startedAt := timing.headers.Load(); startedAt > 0 && contentLength > 0 {
 							elapsed = now.Sub(time.Unix(0, startedAt))
 							if dbg := u.dbg; dbg != nil {
 								debugRecordDuration(&dbg.bodySendNanos, &dbg.bodySendCount, &dbg.bodySendMaxNanos, elapsed)
 							}
 						}
-						if u.ui != nil {
-							u.ui.bodyRequestWritten(contentLength)
+						if ui != nil {
+							ui.bodyRequestWritten(contentLength)
 						}
 					}
 				}
@@ -659,11 +665,12 @@ func (u *uploader) uploadPUTWithTimeout(
 		ctx, cancel, progress = transferRequestContext(ctx, requestTimeout, progressBudget)
 		defer cancel()
 	}
-	if (u.ui != nil || progress != nil) && body != nil && body != http.NoBody && contentLength > 0 {
+	if (ui != nil || progress != nil) && body != nil && body != http.NoBody && contentLength > 0 {
 		body = &transferBodyProgressReader{
 			reader:        body,
-			ui:            u.ui,
-			chunkIndex:    chunkIndex,
+			ui:            ui,
+			fileRead:      src.readerAt != nil,
+			tracker:       ui.bodyProgressTracker(chunkIndex),
 			contentLength: contentLength,
 			progress:      progress,
 		}
@@ -726,7 +733,7 @@ func (u *uploader) uploadPUTWithTimeout(
 			// transport; an aborted write reports zero because the transport
 			// exposes no partial body count.
 			sent := int64(0)
-			if wroteRequestAt.Load() > 0 {
+			if timing.written.Load() > 0 {
 				sent = contentLength
 			}
 			start, endExclusive := receiptContentRange(contentRange)
@@ -746,9 +753,15 @@ func (u *uploader) uploadPUTWithTimeout(
 			})
 		}()
 	}
+	if ui != nil && chunkIndex >= 0 {
+		ui.uploadRequests.Store(&timing, struct{}{})
+	}
 	httpStarted := time.Now()
 	resp, err := client.Do(req)
 	responseAt := time.Now()
+	if ui != nil && chunkIndex >= 0 {
+		ui.uploadRequests.Delete(&timing)
+	}
 	if resp != nil {
 		receiptStatus = resp.StatusCode
 		receiptHeader = resp.Header
@@ -795,17 +808,15 @@ func (u *uploader) uploadPUTWithTimeout(
 		u.observeUploadCooldown(target, cooldownErr, responseAt)
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		if confirmation := uploadConfirmationDuration(wroteRequestAt.Load(), responseAt); confirmation > 0 {
+		if confirmation := uploadConfirmationDuration(timing.written.Load(), responseAt); confirmation > 0 {
 			if d, dbg := confirmation, u.dbg; dbg != nil {
 				debugRecordDuration(&dbg.providerWaitNanos, &dbg.providerWaitCount, &dbg.providerWaitMaxNanos, d)
 			}
-		}
-		u.debugRouteOutcome(target.rawURL, resp.StatusCode, nil)
-		if u.ui != nil {
-			if confirmation := uploadConfirmationDuration(wroteRequestAt.Load(), responseAt); confirmation > 0 {
-				u.ui.recordRequestDuration(confirmation)
+			if ui != nil {
+				ui.recordRequestDuration(confirmation)
 			}
 		}
+		u.debugRouteOutcome(target.rawURL, resp.StatusCode, nil)
 		if before != (routeCircuitState{}) {
 			u.routes.probeSuccess(target.rawURL, before)
 		}
@@ -878,7 +889,7 @@ func uploadConfirmationDuration(wroteRequestAt int64, responseAt time.Time) time
 type transferBodyProgressReader struct {
 	reader        io.Reader
 	ui            *transferUI
-	chunkIndex    int64
+	fileRead      bool
 	contentLength int64
 	readBytes     int64
 	tracker       *atomic.Int64
@@ -886,15 +897,18 @@ type transferBodyProgressReader struct {
 }
 
 func (r *transferBodyProgressReader) Read(p []byte) (int, error) {
+	if r.ui != nil && r.fileRead {
+		r.ui.reading.Add(1)
+	}
 	n, err := r.reader.Read(p)
+	if r.ui != nil && r.fileRead {
+		r.ui.reading.Add(-1)
+	}
 	if n > 0 && r.progress != nil {
 		r.progress.touch()
 	}
 	if n > 0 && r.ui != nil {
 		r.readBytes += int64(n)
-		if r.tracker == nil {
-			r.tracker = r.ui.bodyProgressTracker(r.chunkIndex)
-		}
 		r.ui.recordBodyReadProgress(r.tracker, r.readBytes, r.contentLength, int64(n))
 	}
 	return n, err

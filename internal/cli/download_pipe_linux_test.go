@@ -42,7 +42,8 @@ func TestDownloadStdoutBlockedPipe(t *testing.T) {
 					return nil, req.Context().Err()
 				}
 			})}
-			d := downloader{opts: options{parallel: 2, requestTimeout: 5 * time.Second}, client: client}
+			ui := newTransferUI(transferUIConfig{enabled: true, kind: "download", source: "stdout"})
+			d := downloader{opts: options{parallel: 2, requestTimeout: 5 * time.Second, downloadStdout: true}, client: client, ui: ui}
 			plan := protocol.DownloadPlan{
 				Size: int64(len(payload)), Ranges: stdoutTestRanges(payload, chunk),
 				Mirrors: []protocol.DownloadMirror{{URL: "https://mirror.example/data", SupportsRange: true, MaxParallel: 2}},
@@ -62,6 +63,15 @@ func TestDownloadStdoutBlockedPipe(t *testing.T) {
 			requireNoError(t, err, "wait for first byte")
 			if prefix[0] != payload[0] {
 				t.Fatal("wrong prefix")
+			}
+			if reason != "poll-fallback" {
+				if ui.transferred.Load() != 0 || ui.completedChunks.Load() != 0 {
+					t.Fatalf("blocked stdout counted buffered data: %d bytes, %d parts", ui.transferred.Load(), ui.completedChunks.Load())
+				}
+				s := transferProgressSnapshot{kind: "download", source: "stdout", activity: ui.activity(time.Now())}
+				if got := diagnoseTransferBottleneck(s, transferResourceSample{}); got.name != "output" {
+					t.Fatalf("blocked pipe: %+v", got)
+				}
 			}
 			if reason == "later-range-failed" {
 				close(release)

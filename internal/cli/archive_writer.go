@@ -87,10 +87,11 @@ func (s *archiveSlot) finish() {
 }
 
 type archiveWriter struct {
-	tar    *tar.Writer
-	report *archiveReport
-	direct archiveSlot
-	wrote  bool
+	tar         *tar.Writer
+	report      *archiveReport
+	direct      archiveSlot
+	diagnostics *archiveDiagnostics
+	wrote       bool
 }
 
 func (w *archiveWriter) result(ctx context.Context, err error) error {
@@ -110,19 +111,23 @@ func (w *archiveWriter) write(ctx context.Context, entry archiveOrderedEntry) er
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	w.diagnostics.setStage(archivePacking)
 	name, header, slot := entry.filePath, entry.header, entry.slot
 	if entry.regular != nil {
 		var err error
+		w.diagnostics.setStage(archiveReading)
 		if slot == nil {
 			slot = &w.direct
 			err = slot.read(name, entry.regular, archiveCopyBufferSize)
 		} else {
 			select {
 			case <-ctx.Done():
+				w.diagnostics.setStage(archivePacking)
 				return ctx.Err()
 			case err = <-slot.ready:
 			}
 		}
+		w.diagnostics.setStage(archivePacking)
 		if err != nil {
 			w.report.skipped.add(name, err)
 			return nil
@@ -145,6 +150,12 @@ func (w *archiveWriter) write(ctx context.Context, entry archiveOrderedEntry) er
 		return nil
 	}
 	w.wrote = true
+	if d := w.diagnostics; d != nil {
+		d.entries.Add(1)
+		if slot != nil {
+			d.readBytes.Add(int64(len(slot.data)))
+		}
+	}
 	if slot == nil {
 		return nil
 	}
@@ -183,7 +194,12 @@ func (w *archiveWriter) writeTail(ctx context.Context, slot *archiveSlot) (missi
 		chunk := slot.data[:min(remaining, int64(len(slot.data)))]
 		if readErr == nil {
 			var n int
+			w.diagnostics.setStage(archiveReading)
 			n, readErr = io.ReadFull(slot.file, chunk)
+			w.diagnostics.setStage(archivePacking)
+			if w.diagnostics != nil {
+				w.diagnostics.readBytes.Add(int64(n))
+			}
 			if readErr != nil {
 				missing = remaining - int64(n)
 				clear(chunk[n:])

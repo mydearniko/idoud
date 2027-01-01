@@ -1,17 +1,20 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
+	"unicode"
 
+	"github.com/clipperhouse/displaywidth"
 	"golang.org/x/term"
 )
 
@@ -20,6 +23,7 @@ type transferPhase uint32
 const (
 	transferPhasePlanning transferPhase = iota
 	transferPhaseConnecting
+	transferPhaseVerifying
 	transferPhaseTransferring
 	transferPhaseFinalizing
 	transferPhaseSaving
@@ -29,6 +33,7 @@ type transferUIConfig struct {
 	enabled     bool
 	plain       bool
 	lines       bool
+	terminal    bool
 	tabProgress bool
 	color       bool
 	unicode     bool
@@ -49,6 +54,7 @@ type transferUI struct {
 	enabled     bool
 	plain       bool
 	lines       bool
+	terminal    bool
 	tabProgress bool
 	color       bool
 	unicode     bool
@@ -56,33 +62,44 @@ type transferUI struct {
 	width       func() int
 	kind        string
 	source      string
+	directInput bool
 	started     time.Time
 
 	detailsMu        sync.RWMutex
 	name             string
+	destination      string
 	planDetail       string
 	phase            transferPhase
 	phaseSince       time.Time
+	phaseBase        int64
+	transferStart    time.Time
+	baselineBytes    int64 // already verified, never sampled as throughput
+	priorWrites      int64 // fresh bytes written before a plan refresh
 	summaryFinalized bool
 
-	total           atomic.Int64
-	totalChunks     atomic.Int64
-	transferred     atomic.Int64
-	baselineBytes   atomic.Int64
-	readBytes       atomic.Int64
-	bodyReadBytes   atomic.Int64
-	bodySentBytes   atomic.Int64
-	bodyWritten     atomic.Int64
-	bodyRequests    atomic.Int64
-	completedChunks atomic.Int64
-	inFlight        atomic.Int64
-	retries         atomic.Int64
-	rateGeneration  atomic.Int64
-	transferStart   atomic.Int64
-	inputClosed     atomic.Bool
-	requestNanos    atomic.Int64
-	requestCount    atomic.Int64
-	bodyProgress    sync.Map
+	total              atomic.Int64
+	totalChunks        atomic.Int64
+	transferred        atomic.Int64 // new bytes only, excluding the resume baseline
+	readBytes          atomic.Int64
+	bodyReadBytes      atomic.Int64
+	bodySentBytes      atomic.Int64
+	bodyWritten        atomic.Int64
+	bodyRequests       atomic.Int64
+	completedChunks    atomic.Int64
+	inFlight           atomic.Int64
+	retries            atomic.Int64
+	retryWaiters       atomic.Int64
+	inputClosed        atomic.Bool
+	requestNanos       atomic.Int64
+	requestCount       atomic.Int64
+	reading            atomic.Int64
+	writing            atomic.Int64
+	downloadRequests   atomic.Int64
+	uploadRequests     sync.Map // *uploadRequestTiming, only while Do is running
+	bodyProgress       sync.Map // chunk index -> highest offset across attempts
+	archiveDiagnostics *archiveDiagnostics
+	resources          transferResourceSampler
+	bottleneckState    bottleneckHysteresis
 
 	outputMu         sync.Mutex
 	lastLineWidth    int
@@ -91,9 +108,7 @@ type transferUI struct {
 	tabProgressSet   bool
 	tabProgressState terminalTabProgressState
 	tabProgressValue int
-	planOnce         sync.Once
-	resumeOnce       sync.Once
-	destinationOnce  sync.Once
+	destinationShown bool // read by the caller only after stop has joined the renderer
 
 	stopOnce sync.Once
 	stopCh   chan bool
@@ -101,30 +116,41 @@ type transferUI struct {
 }
 
 type transferProgressSnapshot struct {
-	kind                string
-	source              string
-	phase               transferPhase
-	total               int64
-	transferred         int64
-	readBytes           int64
-	totalChunks         int64
-	completedChunks     int64
-	inFlight            int64
-	retries             int64
-	rate                float64
-	readRate            float64
-	stalled             bool
-	inputClosed         bool
-	confirmationLatency time.Duration
-	phaseElapsed        time.Duration
-	elapsed             time.Duration
-	baselineBytes       int64
-	bodyReadBytes       int64
-	bodySentBytes       int64
-	bodyWritten         int64
-	bodyRequests        int64
-	sendRate            float64
-	tick                int
+	kind                 string
+	source               string
+	directInput          bool
+	phase                transferPhase
+	phaseSince           time.Time
+	phaseBase            int64
+	priorWrites          int64
+	retryWaiters         int64
+	total                int64
+	transferred          int64
+	readBytes            int64
+	archiveReadBytes     int64
+	archiveEntries       int64
+	totalChunks          int64
+	completedChunks      int64
+	inFlight             int64
+	retries              int64
+	rate                 float64
+	readRate             float64
+	stalled              bool
+	inputClosed          bool
+	confirmationLatency  time.Duration
+	phaseElapsed         time.Duration
+	elapsed              time.Duration
+	baselineBytes        int64
+	bodyReadBytes        int64
+	bodySentBytes        int64
+	bodyWritten          int64
+	bodyRequests         int64
+	sendRate             float64
+	activity             transferActivity
+	bottleneck           string
+	bottleneckConfidence string
+	bottleneckEvidence   string
+	tick                 int
 }
 
 type progressRateSample struct {
@@ -150,6 +176,7 @@ func terminalTransferUIConfig(opts options, kind, source, name string, total, to
 		enabled:     enabled,
 		plain:       plain,
 		lines:       lines,
+		terminal:    stderrTTY,
 		tabProgress: enabled && !plain && terminalTabProgressEnabled(stderrTTY, os.Getenv),
 		color:       enabled && !plain && colorOutputEnabled(),
 		unicode:     strings.TrimSpace(os.Getenv("IDOUD_ASCII")) == "",
@@ -175,6 +202,7 @@ func newTransferUI(config transferUIConfig) *transferUI {
 		enabled:     config.enabled,
 		plain:       config.plain,
 		lines:       config.lines,
+		terminal:    config.terminal,
 		tabProgress: config.tabProgress && !config.plain,
 		color:       config.color,
 		unicode:     config.unicode,
@@ -234,13 +262,32 @@ func stderrTerminalWidth() int {
 			width = 96
 		}
 	}
-	if width < 40 {
-		return 40
-	}
-	if width > 180 {
-		return 180
-	}
 	return width
+}
+
+// Slow path checks and stdin detection can block before an upload has a
+// name. Join the one-shot notification before starting the regular UI.
+func watchSourcePreparation(opts options) func() {
+	done := make(chan struct{})
+	timer := time.AfterFunc(750*time.Millisecond, func() {
+		defer close(done)
+		if opts.archive {
+			ui := newTransferUI(terminalTransferUIConfig(opts, "upload", "archive", "", -1, -1))
+			ui.emitInfo("archive", "checking input paths")
+			return
+		}
+		ui := newTransferUI(terminalTransferUIConfig(opts, "upload", "stdin", "", -1, -1))
+		if ui.plain {
+			ui.writePlainLine(time.Now(), "info", `label="input"`, `detail="waiting for stdin type detection"`, `bottleneck="input"`, `bottleneck_confidence="high"`, `bottleneck_evidence="stdin prefix"`)
+		} else if ui.enabled {
+			ui.writeStyledLineLocked(time.Now(), ui.accentLight("focus input")+"  waiting for stdin type detection")
+		}
+	})
+	return func() {
+		if !timer.Stop() {
+			<-done
+		}
+	}
 }
 
 func (ui *transferUI) start() {
@@ -271,41 +318,68 @@ func (ui *transferUI) loop() {
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	rate := progressRateEstimator{}
-	readRate := progressRateEstimator{}
-	sendRate := progressRateEstimator{}
-	generation := ui.rateGeneration.Load()
+	var rates transferRates
 	tick := 0
-	render := func(now time.Time, force bool) float64 {
-		if currentGeneration := ui.rateGeneration.Load(); currentGeneration != generation {
-			generation = currentGeneration
-			rate.reset(now, ui.transferred.Load())
-			sendRate.reset(now, ui.bodySentBytes.Load())
-		}
-		confirmedRate, stalled := rate.observe(now, ui.transferred.Load())
-		inputRate, _ := readRate.observe(now, ui.readBytes.Load())
-		bodyRate, _ := sendRate.observe(now, ui.bodySentBytes.Load())
-		draw(now, ui.snapshot(now, confirmedRate, inputRate, bodyRate, stalled, tick), force)
-		return confirmedRate
+	sample := func(now time.Time) transferProgressSnapshot {
+		snapshot := ui.snapshot(now, tick)
+		rates.observe(now, &snapshot)
+		return snapshot
 	}
 
 	now := time.Now()
-	rate.reset(now, ui.transferred.Load())
-	readRate.reset(now, ui.readBytes.Load())
-	sendRate.reset(now, ui.bodySentBytes.Load())
-	render(now, true)
+	draw(now, sample(now), true)
 	for {
 		select {
 		case success := <-ui.stopCh:
-			now = time.Now()
-			finalRate := render(now, true)
-			ui.finishLine(success, finalRate, now)
+			now := time.Now()
+			snapshot := sample(now)
+			// By now the workers and timers have exited. Don't render their
+			// absence as a fresh start or clear a warning before the error.
+			if success {
+				draw(now, snapshot, true)
+			} else if ui.plain {
+				ui.writePlainSnapshot(now, snapshot, "stopped")
+			}
+			ui.finishLine(success, snapshot, now)
 			return
-		case now = <-ticker.C:
+		case <-ticker.C:
 			tick++
-			render(now, false)
+			now := time.Now()
+			draw(now, sample(now), false)
 		}
 	}
+}
+
+// Use the very same counters as the rendered snapshot. Verification of a
+// saved range can finish while fresh bytes are arriving on another worker.
+type transferRates struct {
+	archiveReadBytes, archiveEntries int64
+	archiveAdvance                   time.Time
+	phaseSince                       time.Time
+	confirmed, input, sent           progressRateEstimator
+}
+
+func (r *transferRates) observe(now time.Time, s *transferProgressSnapshot) {
+	if s.phase != transferPhaseTransferring {
+		return
+	}
+	if r.phaseSince != s.phaseSince {
+		r.phaseSince = s.phaseSince
+		r.confirmed.reset(s.phaseSince, s.phaseBase)
+		r.input.reset(s.phaseSince, 0)
+		r.sent.reset(s.phaseSince, s.baselineBytes)
+	}
+	s.rate, s.stalled = r.confirmed.observe(now, s.transferred-s.baselineBytes)
+	if s.kind == "upload" {
+		s.readRate, _ = r.input.observe(now, s.readBytes)
+		s.sendRate, _ = r.sent.observe(now, s.bodySentBytes)
+	}
+	if s.archiveReadBytes != r.archiveReadBytes || s.archiveEntries != r.archiveEntries {
+		r.archiveReadBytes, r.archiveEntries = s.archiveReadBytes, s.archiveEntries
+		r.archiveAdvance = now
+	}
+	s.stalled = s.stalled && s.sendRate == 0 && s.readRate == 0 && (s.total < 0 || s.transferred < s.total) &&
+		(r.archiveAdvance.IsZero() || now.Sub(r.archiveAdvance) >= progressStallDelay)
 }
 
 // plainDrawer returns the delta-gated plain renderer. It emits a snapshot only
@@ -316,17 +390,25 @@ func (ui *transferUI) plainDrawer() func(time.Time, transferProgressSnapshot, bo
 	lastTransferred := int64(-1)
 	lastCompleted := int64(-1)
 	lastRetries := int64(-1)
+	lastActive := int64(-1)
 	lastBodyRead := int64(-1)
+	lastInput := int64(-1)
+	var lastArchiveBytes, lastEntries int64
 	lastBodySent := int64(-1)
 	lastBodyWritten := int64(-1)
 	lastInputClosed := false
+	lastFocus, lastState := "", ""
 	lastEmit := time.Time{}
 	return func(now time.Time, snapshot transferProgressSnapshot, force bool) {
 		bodyReadAdvanced := lastBodyRead < 0 || snapshot.bodyReadBytes-lastBodyRead >= 8*1024*1024
-		changed := snapshot.phase != lastPhase ||
+		state := plainProgressState(snapshot)
+		changed := snapshot.phase != lastPhase || state != lastState || snapshot.bottleneck != lastFocus ||
 			snapshot.transferred != lastTransferred ||
+			snapshot.readBytes != lastInput ||
+			snapshot.archiveReadBytes != lastArchiveBytes || snapshot.archiveEntries != lastEntries ||
 			snapshot.completedChunks != lastCompleted ||
 			snapshot.retries != lastRetries ||
+			snapshot.activity.requests != lastActive ||
 			snapshot.bodySentBytes != lastBodySent ||
 			snapshot.bodyWritten != lastBodyWritten ||
 			snapshot.inputClosed != lastInputClosed || bodyReadAdvanced
@@ -334,11 +416,15 @@ func (ui *transferUI) plainDrawer() func(time.Time, transferProgressSnapshot, bo
 		if !force && !changed && !heartbeat {
 			return
 		}
-		ui.writePlainSnapshot(now, snapshot)
+		ui.writePlainSnapshot(now, snapshot, state)
 		lastPhase = snapshot.phase
+		lastState, lastFocus = state, snapshot.bottleneck
 		lastTransferred = snapshot.transferred
+		lastInput = snapshot.readBytes
+		lastArchiveBytes, lastEntries = snapshot.archiveReadBytes, snapshot.archiveEntries
 		lastCompleted = snapshot.completedChunks
 		lastRetries = snapshot.retries
+		lastActive = snapshot.activity.requests
 		lastBodyRead = snapshot.bodyReadBytes
 		lastBodySent = snapshot.bodySentBytes
 		lastBodyWritten = snapshot.bodyWritten
@@ -366,10 +452,15 @@ func (ui *transferUI) setPhase(phase transferPhase) {
 	if ui.phase != phase {
 		ui.phase = phase
 		ui.phaseSince = now
+		if phase == transferPhaseTransferring {
+			ui.phaseBase = ui.transferred.Load()
+			if ui.transferStart.IsZero() {
+				ui.transferStart = now
+			}
+		}
 	}
 	ui.detailsMu.Unlock()
 	if phase == transferPhaseTransferring {
-		ui.transferStart.CompareAndSwap(0, now.UnixNano())
 		ui.finalizeSummary(now)
 	}
 }
@@ -391,45 +482,77 @@ func (ui *transferUI) setPlan(detail string) {
 	if ui == nil || !ui.enabled || strings.TrimSpace(detail) == "" {
 		return
 	}
-	ui.planOnce.Do(func() {
-		detail = strings.TrimSpace(detail)
-		ui.detailsMu.Lock()
-		ui.planDetail = detail
-		ui.detailsMu.Unlock()
-		if ui.plain {
-			ui.emitInfo("plan", detail)
-			return
-		}
-		ui.renderDynamic(time.Now(), ui.formatTransferSummary(ui.currentWidth()))
-	})
+	detail = strings.TrimSpace(detail)
+	// Convert only the generated plan, never the filename sharing its line.
+	if !ui.unicode && !ui.plain {
+		detail = asciiPlan.Replace(detail)
+	}
+	ui.detailsMu.Lock()
+	changed := detail != ui.planDetail
+	ui.planDetail = detail
+	finalized := ui.summaryFinalized
+	ui.detailsMu.Unlock()
+	if !changed {
+		return
+	}
+	if ui.plain || finalized {
+		ui.emitInfo("plan", detail)
+		return
+	}
+	if width := ui.currentWidth(); width >= 5 {
+		ui.renderDynamic(time.Now(), ui.formatTransferSummary(width))
+	}
 }
 
 func (ui *transferUI) setDestination(path string) {
 	if ui == nil || !ui.enabled || strings.TrimSpace(path) == "" {
 		return
 	}
-	ui.destinationOnce.Do(func() { ui.emitInfo("save", path) })
+	// Logs retain a separate destination event. The live heading has room
+	// for the resolved path instead, even if the URL supplied only an ID.
+	if ui.plain || ui.lines {
+		ui.emitInfo("save", path)
+		return
+	}
+	ui.detailsMu.Lock()
+	ui.destination = terminalText(path)
+	ui.detailsMu.Unlock()
 }
 
 func (ui *transferUI) setBaseline(bytes, chunks int64) {
 	if ui == nil {
 		return
 	}
-	if bytes < 0 {
-		bytes = 0
-	}
-	if chunks < 0 {
-		chunks = 0
-	}
-	ui.baselineBytes.Store(bytes)
-	ui.transferred.Store(bytes)
+	ui.detailsMu.Lock()
+	ui.priorWrites += ui.transferred.Swap(0)
+	ui.baselineBytes = bytes
 	ui.bodySentBytes.Store(bytes)
 	ui.completedChunks.Store(chunks)
-	ui.rateGeneration.Add(1)
-	if ui.enabled && bytes > 0 {
-		ui.resumeOnce.Do(func() {
-			ui.emitInfo("resume", formatByteSize(bytes)+" already verified")
-		})
+	ui.detailsMu.Unlock()
+	if bytes > 0 {
+		ui.reportResume()
+	}
+}
+
+func (ui *transferUI) verifiedRange(size int64) {
+	if ui == nil {
+		return
+	}
+	ui.detailsMu.Lock()
+	ui.baselineBytes += size
+	ui.completedChunks.Add(1)
+	ui.detailsMu.Unlock()
+}
+
+func (ui *transferUI) reportResume() {
+	if ui == nil || !ui.enabled {
+		return
+	}
+	ui.detailsMu.RLock()
+	verified := ui.baselineBytes
+	ui.detailsMu.RUnlock()
+	if verified > 0 {
+		ui.emitInfo("resume", formatByteSize(verified)+" already verified")
 	}
 }
 
@@ -549,6 +672,21 @@ func (ui *transferUI) retried() {
 	}
 }
 
+// A retry count is historical. A timer belongs to a single worker and must
+// stop affecting the display immediately when it fires or is canceled.
+func (ui *transferUI) waitForRetry(ctx context.Context, delay time.Duration) error {
+	if ui != nil && delay > 0 {
+		ui.retryWaiters.Add(1)
+		defer ui.retryWaiters.Add(-1)
+	}
+	return sleepContext(ctx, delay)
+}
+
+func (s transferProgressSnapshot) waitingForRetry() bool {
+	a := s.activity
+	return s.retryWaiters > 0 && a.requests+a.sending+a.confirming+a.reading+a.writing == 0
+}
+
 func (ui *transferUI) recordRequestDuration(duration time.Duration) {
 	if ui == nil || duration <= 0 {
 		return
@@ -573,7 +711,7 @@ func (ui *transferUI) emitInfo(label, detail string) {
 	} else {
 		ui.lastRenderedLine = ""
 	}
-	ui.writeStyledLineLocked(now, ui.dim(label)+"  "+ui.trimVisible(detail, ui.currentWidth()-utf8.RuneCountInString(label)-3))
+	ui.writeStyledLineLocked(now, ui.dim(label)+"  "+terminalText(detail))
 }
 
 func (ui *transferUI) formatTransferSummary(width int) string {
@@ -582,54 +720,58 @@ func (ui *transferUI) formatTransferSummary(width int) string {
 	}
 	ui.detailsMu.RLock()
 	name := strings.TrimSpace(ui.name)
+	destination := ui.destination
 	plan := strings.TrimSpace(ui.planDetail)
 	ui.detailsMu.RUnlock()
 	if name == "" {
 		name = "unnamed"
 	}
 
-	plain := "idoud"
-	kind := strings.TrimSpace(ui.kind)
-	if kind != "" {
-		plain += " · " + kind
+	sep := ui.separator()
+	heading := ui.accent("idoud")
+	if ui.kind != "" {
+		heading += ui.dim(sep + ui.kind)
 	}
-	source := strings.TrimSpace(ui.source)
-	if source == "stdin" || source == "archive" {
+	source := ui.source
+	name = terminalText(name)
+	prefixWidth := visibleTerminalWidth(heading) + 3
+	if destination != "" {
+		// Drop the source and then the prefix before cutting the actual path.
+		remaining := width - visibleTerminalWidth(destination) - prefixWidth
+		if remaining < 0 {
+			return ui.trimVisible(destination, width)
+		}
+		arrow := " → "
+		if !ui.unicode {
+			arrow = " -> "
+		}
+		if (source == "stdout" || filepath.Base(destination) != name) && visibleTerminalWidth(name)+visibleTerminalWidth(arrow) <= remaining {
+			name += arrow + destination
+		} else {
+			name = destination
+		}
+	} else if width < prefixWidth+7 {
+		return ui.trimVisible(name, width)
+	}
+	if (source == "stdin" || source == "archive") && !strings.HasPrefix(name, source+".") {
 		name = source + " " + name
 	}
-	plain += " · " + name
+	heading += sep + name
 	if total := ui.total.Load(); total >= 0 {
-		plain += " · " + formatByteSize(total)
+		heading = ui.fitProgressFields(width, heading, formatByteSize(total))
 	}
 	if plan != "" {
-		plain += " · " + plan
+		heading = ui.fitProgressFields(width, heading, strings.Split(terminalText(plan), sep)...)
 	}
-	plain = ui.trimVisible(plain, width)
-
-	base := "idoud"
-	if kind != "" {
-		base += " · " + kind
-	}
-	if strings.HasPrefix(plain, base) {
-		styled := ui.accent("idoud")
-		if kind != "" {
-			styled += ui.dim(" · " + kind)
-		}
-		return styled + strings.TrimPrefix(plain, base)
-	}
-	return plain
+	return ui.trimVisible(heading, width)
 }
 
-func (ui *transferUI) formatTransferSummaryStatus(status string) string {
-	status = strings.TrimSpace(status)
-	if status == "" {
-		return ui.formatTransferSummary(ui.currentWidth())
-	}
-	available := ui.currentWidth() - visibleTerminalWidth(status) - 3
+func (ui *transferUI) formatTransferSummaryStatus(status string, width int) string {
+	available := width - visibleTerminalWidth(status) - 3
 	if available < 20 {
 		return "  " + status
 	}
-	return ui.formatTransferSummary(available) + ui.dim(" · ") + status
+	return ui.formatTransferSummary(available) + ui.dim(ui.separator()) + status
 }
 
 func (ui *transferUI) finalizeSummary(now time.Time) {
@@ -642,9 +784,14 @@ func (ui *transferUI) finalizeSummary(now time.Time) {
 		return
 	}
 	ui.summaryFinalized = true
+	destination := ui.destination
 	ui.detailsMu.Unlock()
 
-	line := ui.formatTransferSummary(ui.currentWidth())
+	width := ui.currentWidth()
+	if width < 5 {
+		return
+	}
+	line := ui.formatTransferSummary(width)
 	ui.outputMu.Lock()
 	defer ui.outputMu.Unlock()
 	if ui.lines {
@@ -655,52 +802,84 @@ func (ui *transferUI) finalizeSummary(now time.Time) {
 		return
 	}
 	ui.clearDynamicLocked()
-	ui.writeStyledLineLocked(now, line)
+	// Use the width that produced the permanent heading, not the terminal
+	// width at the end of a potentially long transfer.
+	_, err := fmt.Fprintln(ui.writer, line)
+	ui.destinationShown = err == nil && ui.terminal && destination != "" && visibleTerminalWidth(destination) <= width
 }
 
-func (ui *transferUI) snapshot(now time.Time, rate, readRate, sendRate float64, stalled bool, tick int) transferProgressSnapshot {
-	ui.detailsMu.RLock()
-	phase := ui.phase
-	phaseSince := ui.phaseSince
-	ui.detailsMu.RUnlock()
+func (ui *transferUI) snapshot(now time.Time, tick int) transferProgressSnapshot {
 	requestCount := ui.requestCount.Load()
 	confirmationLatency := time.Duration(0)
 	if requestCount > 0 {
 		confirmationLatency = time.Duration(ui.requestNanos.Load() / requestCount)
 	}
-	elapsed := now.Sub(ui.started)
-	if transferStarted := ui.transferStart.Load(); transferStarted > 0 {
-		elapsed = now.Sub(time.Unix(0, transferStarted))
+	ui.detailsMu.RLock()
+	started := ui.transferStart
+	if started.IsZero() {
+		started = ui.started
 	}
-	if elapsed < 0 {
-		elapsed = 0
-	}
-	return transferProgressSnapshot{
+	snapshot := transferProgressSnapshot{
 		kind:                ui.kind,
 		source:              ui.source,
-		phase:               phase,
+		directInput:         ui.directInput,
+		phase:               ui.phase,
+		phaseSince:          ui.phaseSince,
+		phaseBase:           ui.phaseBase,
 		total:               ui.total.Load(),
-		transferred:         ui.transferred.Load(),
-		baselineBytes:       ui.baselineBytes.Load(),
+		transferred:         ui.baselineBytes + ui.transferred.Load(),
+		baselineBytes:       ui.baselineBytes,
+		priorWrites:         ui.priorWrites,
 		readBytes:           ui.readBytes.Load(),
 		bodyReadBytes:       ui.bodyReadBytes.Load(),
 		bodySentBytes:       ui.bodySentBytes.Load(),
 		bodyWritten:         ui.bodyWritten.Load(),
 		bodyRequests:        ui.bodyRequests.Load(),
-		sendRate:            sendRate,
 		totalChunks:         ui.totalChunks.Load(),
 		completedChunks:     ui.completedChunks.Load(),
 		inFlight:            ui.inFlight.Load(),
 		retries:             ui.retries.Load(),
-		rate:                rate,
-		readRate:            readRate,
-		stalled:             stalled,
+		retryWaiters:        ui.retryWaiters.Load(),
 		inputClosed:         ui.inputClosed.Load(),
 		confirmationLatency: confirmationLatency,
-		phaseElapsed:        now.Sub(phaseSince),
-		elapsed:             elapsed,
+		phaseElapsed:        max(0, now.Sub(ui.phaseSince)),
+		elapsed:             max(0, now.Sub(started)),
 		tick:                tick,
 	}
+	ui.detailsMu.RUnlock()
+	if d := ui.archiveDiagnostics; d != nil {
+		snapshot.archiveReadBytes = d.readBytes.Load()
+		snapshot.archiveEntries = d.entries.Load()
+	}
+	if snapshot.source == "stdin" && ui.directInput {
+		// Redirected regular files use ReaderAt rather than the stream loop.
+		snapshot.readBytes = max(snapshot.readBytes, snapshot.bodySentBytes-snapshot.baselineBytes)
+	}
+	if snapshot.phase != transferPhaseTransferring {
+		ui.bottleneckState = bottleneckHysteresis{}
+		return snapshot
+	}
+	snapshot.activity = ui.activity(now)
+	if snapshot.waitingForRetry() || snapshot.total >= 0 && snapshot.transferred >= snapshot.total {
+		ui.bottleneckState = bottleneckHysteresis{}
+		return snapshot
+	}
+	var resources transferResourceSample
+	if snapshot.blockingStage() == "" {
+		resources = ui.resources.sample(now)
+	} else {
+		// The next CPU sample must not average in time blocked on I/O.
+		ui.resources.lastAt = time.Time{}
+	}
+	next := diagnoseTransferBottleneck(snapshot, resources)
+	if current := ui.bottleneckState.current.name; current != "" && !snapshot.stageActive(current) {
+		ui.bottleneckState = bottleneckHysteresis{}
+	}
+	stable := ui.bottleneckState.update(now, next)
+	snapshot.bottleneck = stable.name
+	snapshot.bottleneckConfidence = stable.confidence
+	snapshot.bottleneckEvidence = stable.evidence
+	return snapshot
 }
 
 func plainQuote(value string) string {
@@ -724,15 +903,22 @@ func (ui *transferUI) writePlainLine(now time.Time, event string, fields ...stri
 	fmt.Fprintln(ui.writer, line.String())
 }
 
+func (ui *transferUI) progressSemantics() string {
+	if ui.kind != "download" {
+		return "provider_confirmed"
+	}
+	if ui.source == "stdout" {
+		return "stdout_written"
+	}
+	return "disk_written"
+}
+
 func (ui *transferUI) writePlainStart(now time.Time) {
 	source := strings.TrimSpace(ui.source)
 	if source == "" {
 		source = "file"
 	}
-	semantics := "provider_confirmed"
-	if ui.kind == "download" {
-		semantics = "disk_written"
-	}
+	semantics := ui.progressSemantics()
 	ui.writePlainLine(now, "start",
 		"source="+plainQuote(source),
 		"name="+plainQuote(ui.currentName()),
@@ -747,6 +933,8 @@ func transferPhaseName(phase transferPhase) string {
 		return "planning"
 	case transferPhaseConnecting:
 		return "connecting"
+	case transferPhaseVerifying:
+		return "verifying"
 	case transferPhaseTransferring:
 		return "transferring"
 	case transferPhaseFinalizing:
@@ -766,7 +954,7 @@ func finiteRateInt(rate float64) int64 {
 }
 
 func confirmedAverageRate(snapshot transferProgressSnapshot) float64 {
-	moved := snapshot.transferred - snapshot.baselineBytes
+	moved := snapshot.priorWrites + snapshot.transferred - snapshot.baselineBytes
 	if moved <= 0 || snapshot.elapsed <= 0 {
 		return 0
 	}
@@ -781,18 +969,29 @@ func bodyAverageRate(snapshot transferProgressSnapshot) float64 {
 }
 
 func plainProgressState(snapshot transferProgressSnapshot) string {
+	if snapshot.waitingForRetry() {
+		return "retrying"
+	}
 	switch snapshot.phase {
 	case transferPhasePlanning:
 		return "preparing_plan"
 	case transferPhaseConnecting:
 		return "connecting_routes"
+	case transferPhaseVerifying:
+		return "verifying_download"
 	case transferPhaseFinalizing:
 		return "committing_provider_data"
 	case transferPhaseSaving:
 		return "saving_file"
 	}
 	if snapshot.kind == "download" {
-		if snapshot.stalled && snapshot.inFlight > 0 {
+		if snapshot.source == "stdout" && snapshot.activity.writing > 0 {
+			return "writing_stdout"
+		}
+		if snapshot.activity.writing > 0 && (snapshot.stalled || snapshot.rate <= 0) {
+			return "writing_file"
+		}
+		if snapshot.activity.reading > 0 && (snapshot.stalled || snapshot.rate <= 0) {
 			return "awaiting_download_data"
 		}
 		if snapshot.rate > 0 || snapshot.inFlight > 0 {
@@ -800,23 +999,33 @@ func plainProgressState(snapshot transferProgressSnapshot) string {
 		}
 		return "waiting"
 	}
-	if snapshot.bodyReadBytes > snapshot.bodyWritten && snapshot.inFlight > 0 {
+	if snapshot.activity.sending > 0 {
 		return "writing_request_bodies"
+	}
+	if snapshot.activity.confirming > 0 {
+		return "awaiting_provider_storage"
+	}
+	if snapshot.activity.requests > 0 {
+		return "connecting_routes"
+	}
+	if snapshot.activity.reading > 0 && !snapshot.inputClosed {
+		if snapshot.source == "archive" {
+			switch snapshot.activity.archiveStage {
+			case archiveScanning:
+				return "scanning_archive"
+			case archiveReading:
+				return "reading_archive_files"
+			default:
+				return "packing_archive"
+			}
+		}
+		return "reading_input"
 	}
 	if snapshot.inputClosed && snapshot.inFlight > 0 {
 		return "awaiting_confirmation"
 	}
-	if snapshot.bodyWritten > snapshot.transferred && snapshot.inFlight > 0 {
-		return "awaiting_provider_storage"
-	}
-	if snapshot.stalled && snapshot.inFlight > 0 {
-		return "awaiting_confirmation"
-	}
 	if snapshot.rate > 0 {
 		return "confirming"
-	}
-	if snapshot.readRate > 0 {
-		return "reading_input"
 	}
 	if snapshot.inFlight > 0 {
 		return "warming_up"
@@ -824,14 +1033,11 @@ func plainProgressState(snapshot transferProgressSnapshot) string {
 	return "waiting"
 }
 
-func (ui *transferUI) writePlainSnapshot(now time.Time, snapshot transferProgressSnapshot) {
-	semantics := "provider_confirmed"
-	if ui.kind == "download" {
-		semantics = "disk_written"
-	}
+func (ui *transferUI) writePlainSnapshot(now time.Time, snapshot transferProgressSnapshot, state string) {
+	semantics := ui.progressSemantics()
 	fields := []string{
 		"phase=" + transferPhaseName(snapshot.phase),
-		"state=" + plainProgressState(snapshot),
+		"state=" + state,
 		"progress_semantics=" + semantics,
 		fmt.Sprintf("phase_elapsed_ms=%d", snapshot.phaseElapsed.Milliseconds()),
 		fmt.Sprintf("elapsed_ms=%d", snapshot.elapsed.Milliseconds()),
@@ -839,8 +1045,17 @@ func (ui *transferUI) writePlainSnapshot(now time.Time, snapshot transferProgres
 		fmt.Sprintf("baseline_bytes=%d", snapshot.baselineBytes),
 		fmt.Sprintf("completed_rate_bps=%d", finiteRateInt(snapshot.rate)),
 		fmt.Sprintf("completed_average_bps=%d", finiteRateInt(confirmedAverageRate(snapshot))),
-		fmt.Sprintf("active_requests=%d", snapshot.inFlight),
+		fmt.Sprintf("active_requests=%d", snapshot.activity.requests),
 		fmt.Sprintf("retries=%d", snapshot.retries),
+	}
+	if state != "stopped" && snapshot.bottleneck != "" {
+		fields = append(fields, "bottleneck="+plainQuote(snapshot.bottleneck))
+		if snapshot.bottleneckConfidence != "" {
+			fields = append(fields, "bottleneck_confidence="+plainQuote(snapshot.bottleneckConfidence))
+		}
+		if snapshot.bottleneckEvidence != "" {
+			fields = append(fields, "bottleneck_evidence="+plainQuote(snapshot.bottleneckEvidence))
+		}
 	}
 	if snapshot.total >= 0 {
 		percent := float64(100)
@@ -850,7 +1065,9 @@ func (ui *transferUI) writePlainSnapshot(now time.Time, snapshot transferProgres
 		if percent < 0 {
 			percent = 0
 		}
-		if percent > 100 {
+		if snapshot.transferred < snapshot.total {
+			percent = min(percent, 99.99)
+		} else {
 			percent = 100
 		}
 		fields = append(fields,
@@ -868,6 +1085,8 @@ func (ui *transferUI) writePlainSnapshot(now time.Time, snapshot transferProgres
 		field := "input_bytes"
 		if snapshot.source == "archive" {
 			field = "packed_bytes"
+			fields = append(fields, fmt.Sprintf("archive_read_bytes=%d", snapshot.archiveReadBytes),
+				fmt.Sprintf("archive_entries=%d", snapshot.archiveEntries))
 		}
 		fields = append(fields, fmt.Sprintf("%s=%d", field, snapshot.readBytes))
 	}
@@ -882,232 +1101,302 @@ func (ui *transferUI) writePlainSnapshot(now time.Time, snapshot transferProgres
 			fmt.Sprintf("confirmation_average_ms=%d", snapshot.confirmationLatency.Milliseconds()),
 		)
 	}
-	eta := progressETA(snapshot)
 	etaMillis := int64(-1)
-	if eta > 0 {
-		etaMillis = eta.Milliseconds()
+	if state != "stopped" {
+		if eta := progressETA(snapshot); eta > 0 {
+			etaMillis = eta.Milliseconds()
+		}
 	}
 	fields = append(fields, fmt.Sprintf("eta_ms=%d", etaMillis))
 	ui.writePlainLine(now, "progress", fields...)
 }
 
-func (ui *transferUI) formatProgress(snapshot transferProgressSnapshot) string {
+func (ui *transferUI) formatProgress(s transferProgressSnapshot) string {
 	width := ui.currentWidth()
-	switch snapshot.phase {
+	if s.phase == transferPhaseTransferring {
+		return ui.formatTransfer(s, width)
+	}
+	if width <= 5 {
+		return ui.spinner(s.tick)
+	}
+	var label, short string
+	switch s.phase {
 	case transferPhasePlanning:
-		status := ui.spinner(snapshot.tick) + " " + ui.accentLight("preparing plan") + ui.dim(" · "+formatProgressElapsed(snapshot.phaseElapsed))
-		if snapshot.retries > 0 {
-			status += ui.link(fmt.Sprintf(" · retry %d", snapshot.retries))
-		}
-		return ui.formatTransferSummaryStatus(status)
+		label, short = "preparing plan", "plan"
 	case transferPhaseConnecting:
-		status := ui.spinner(snapshot.tick) + " " + ui.accentLight("connecting routes") + ui.dim(" · "+formatProgressElapsed(snapshot.phaseElapsed))
-		return ui.formatTransferSummaryStatus(status)
+		label, short = "connecting routes", "connect"
+	case transferPhaseVerifying:
+		label, short = "verifying download", "verify"
 	case transferPhaseFinalizing:
-		label := "committing provider data"
-		if snapshot.kind == "download" {
-			label = "verifying download"
-		}
-		if width < 62 {
-			label = "finalizing"
-		}
-		return "  " + ui.spinner(snapshot.tick) + " " + ui.accentLight(label) + ui.dim(" · "+formatByteSize(snapshot.transferred)+" · "+formatProgressElapsed(snapshot.phaseElapsed))
+		label, short = "committing provider data", "finalizing"
 	case transferPhaseSaving:
-		label := "syncing completed file"
-		if width < 62 {
-			label = "saving"
-		}
-		return "  " + ui.spinner(snapshot.tick) + " " + ui.accentLight(label) + ui.dim(" · "+formatByteSize(snapshot.transferred)+" · "+formatProgressElapsed(snapshot.phaseElapsed))
+		label, short = "syncing completed file", "saving"
 	}
-	if snapshot.total < 0 {
-		return ui.formatUnknownProgress(snapshot, width)
+	if s.waitingForRetry() {
+		label, short = "waiting to retry", "retry"
 	}
-	return ui.formatKnownProgress(snapshot, width)
+	if width < 40 {
+		label = short
+	}
+	if width < len(label)+2 {
+		return ui.spinner(s.tick)
+	}
+	status := ui.spinner(s.tick) + " " + ui.accentLight(label)
+	if width < 24 {
+		return status
+	}
+	elapsed := ui.dim(formatProgressElapsed(s.phaseElapsed))
+	if s.phase == transferPhaseVerifying || s.phase == transferPhaseFinalizing || s.phase == transferPhaseSaving {
+		return ui.fitProgressFields(width, "  "+status, ui.dim(formatByteSize(s.transferred)), elapsed)
+	}
+	retry := ""
+	if s.retries > 0 {
+		retry = ui.link(fmt.Sprintf("retry %d", s.retries))
+	}
+	return ui.formatTransferSummaryStatus(ui.fitProgressFields(width-2, status, retry, elapsed), width)
 }
 
-func (ui *transferUI) formatKnownProgress(snapshot transferProgressSnapshot, width int) string {
-	total := snapshot.total
-	confirmed := snapshot.transferred
-	if total <= 0 {
-		confirmed = 0
-	}
-	if confirmed < 0 {
-		confirmed = 0
-	}
-	if total > 0 && confirmed > total {
-		confirmed = total
-	}
-	sent := snapshot.bodySentBytes
-	if sent < confirmed {
-		sent = confirmed
-	}
-	if sent < 0 {
-		sent = 0
-	}
-	if total > 0 && sent > total {
-		sent = total
-	}
-	showSent := snapshot.kind == "upload" && sent > confirmed
-	done := confirmed
-	if showSent {
-		done = sent
-	}
-	ratio := 1.0
-	if total > 0 {
-		ratio = float64(done) / float64(total)
-	}
-	percent := fmt.Sprintf("%5.1f%%", ratio*100)
-	rateText := "warming up"
-	if showSent && sent < total && snapshot.sendRate > 0 {
-		rateText = "sending " + formatRateFromPerSecond(snapshot.sendRate)
-	} else if showSent && sent < total && snapshot.inFlight > 0 {
-		rateText = "sending request bodies"
-	} else if showSent && confirmed < total {
-		rateText = "awaiting storage"
-	} else if snapshot.bodyReadBytes > snapshot.bodyWritten && snapshot.inFlight > 0 {
-		rateText = "sending request bodies"
-	} else if snapshot.inputClosed && snapshot.inFlight > 0 {
-		rateText = "awaiting confirmation"
-	} else if snapshot.bodyWritten > snapshot.transferred && snapshot.inFlight > 0 {
-		rateText = "awaiting provider storage"
-	} else if snapshot.inputClosed && snapshot.source != "file" {
-		rateText = "input complete"
-	} else if snapshot.stalled {
-		if snapshot.inFlight > 0 {
-			rateText = "awaiting confirmation"
-		} else if snapshot.source == "file" {
-			rateText = "waiting"
-		} else {
-			rateText = "waiting for input"
-		}
-	} else if snapshot.rate > 0 {
-		rateText = formatRateFromPerSecond(snapshot.rate)
-	} else if snapshot.readRate > 0 && snapshot.source != "file" {
-		rateText = "input " + formatRateFromPerSecond(snapshot.readRate)
-	}
-	eta := progressETA(snapshot)
-	etaText := "eta —"
-	if eta > 0 {
-		etaText = "eta ~" + formatProgressETA(eta)
-	}
+var asciiPlan = strings.NewReplacer(" · ", " | ", " × ", " x ")
 
-	barWidth := 0
-	switch {
-	case width >= 112:
-		barWidth = 24
-	case width >= 88:
-		barWidth = 16
-	case width >= 72:
-		barWidth = 10
+func (ui *transferUI) separator() string {
+	if ui.unicode || ui.plain {
+		return " · "
 	}
-	line := "  " + ui.progressMark() + " "
-	if barWidth > 0 {
-		line += ui.accent(ui.progressBar(ratio, barWidth)) + " "
-	}
-	if showSent {
-		line += ui.accentLight("sent "+strings.TrimSpace(percent)) + "  "
-	} else {
-		line += ui.accentLight(percent) + "  "
-	}
-	line += formatByteSize(done) + "/" + formatByteSize(total)
-	if width >= 72 {
-		line += ui.dim(" · ") + ui.accent(rateText)
-		if showSent && width >= 96 {
-			line += ui.dim(" · stored ") + formatByteSize(confirmed)
+	return " | "
+}
+
+func (ui *transferUI) fitProgressFields(width int, line string, fields ...string) string {
+	left := width - visibleTerminalWidth(line)
+	for _, field := range fields {
+		if field == "" {
+			continue
 		}
-		line += ui.dim(" · ") + ui.link(etaText)
-	}
-	if width >= 118 && snapshot.totalChunks > 0 {
-		line += ui.dim(fmt.Sprintf(" · %d/%d parts", snapshot.completedChunks, snapshot.totalChunks))
-		if snapshot.inFlight > 0 {
-			line += ui.dim(fmt.Sprintf(" · %d active", snapshot.inFlight))
+		n := visibleTerminalWidth(field) + 3
+		if n > left {
+			continue
 		}
-	}
-	if snapshot.retries > 0 && width >= 96 {
-		line += ui.link(fmt.Sprintf(" · %d retries", snapshot.retries))
+		line += ui.separator() + field
+		left -= n
 	}
 	return line
 }
 
-func (ui *transferUI) formatUnknownProgress(snapshot transferProgressSnapshot, width int) string {
-	barWidth := 16
-	if width < 80 {
-		barWidth = 10
+func transferRateText(s transferProgressSnapshot, sent int64) string {
+	if s.waitingForRetry() {
+		return "waiting to retry"
 	}
-	if width < 62 {
-		barWidth = 0
-	}
-	line := "  " + ui.progressMark() + " "
-	if barWidth > 0 {
-		line += ui.accent(ui.activityBar(snapshot.tick, barWidth)) + " "
-	}
-	sent := snapshot.bodySentBytes
-	if sent < snapshot.transferred {
-		sent = snapshot.transferred
-	}
-	showSent := snapshot.kind == "upload" && sent > snapshot.transferred
-	line += ui.accentLight("streaming") + "  "
-	if showSent {
-		line += "sent " + formatByteSize(sent) + ui.dim(" · stored ") + formatByteSize(snapshot.transferred)
-	} else {
-		line += "stored " + formatByteSize(snapshot.transferred)
-	}
-	if width >= 58 && (snapshot.readBytes > snapshot.transferred || snapshot.source == "stdin" || snapshot.source == "archive") {
-		readLabel := "read"
-		if snapshot.source == "archive" {
-			readLabel = "packed"
+	if s.kind == "download" {
+		if s.source == "stdout" && s.activity.writing > 0 {
+			return "writing stdout"
 		}
-		line += ui.dim(" · ") + readLabel + " " + formatByteSize(snapshot.readBytes)
-	}
-	if width >= 76 {
-		rateText := "warming up"
-		if snapshot.bodyReadBytes > snapshot.bodyWritten && snapshot.inFlight > 0 {
-			rateText = "sending request bodies"
-		} else if snapshot.inputClosed && snapshot.readBytes <= sent && showSent {
-			// Once a finite stdin/archive stream is exhausted and every byte has
-			// entered a request body, a retained send-rate sample describes past
-			// work. Label the remaining durable-provider wait truthfully instead
-			// of making a tiny completed payload look like a slow live transfer.
-			rateText = "awaiting storage"
-		} else if showSent && snapshot.sendRate > 0 {
-			rateText = "sending " + formatRateFromPerSecond(snapshot.sendRate)
-		} else if showSent && snapshot.inFlight > 0 {
-			rateText = "sending request bodies"
-		} else if snapshot.inputClosed && snapshot.inFlight > 0 {
-			rateText = "awaiting confirmation"
-		} else if snapshot.bodyWritten > snapshot.transferred && snapshot.inFlight > 0 {
-			rateText = "awaiting provider storage"
-		} else if snapshot.inputClosed {
-			rateText = "input complete"
-		} else if snapshot.stalled {
-			if snapshot.inFlight > 0 {
-				rateText = "awaiting confirmation"
-			} else if snapshot.source == "file" {
-				rateText = "waiting"
-			} else {
-				rateText = "waiting for input"
+		if s.stalled || s.rate <= 0 {
+			if s.activity.writing > 0 {
+				return "writing file"
 			}
-		} else if snapshot.rate > 0 {
-			rateText = formatRateFromPerSecond(snapshot.rate)
-		} else if snapshot.readRate > 0 {
-			rateText = "input " + formatRateFromPerSecond(snapshot.readRate)
+			if s.stalled || s.activity.reading > 0 {
+				return "waiting for data"
+			}
 		}
-		line += ui.dim(" · ") + ui.accent(rateText)
+	} else {
+		if s.activity.sending > 0 {
+			if s.sendRate > 0 && (s.total < 0 || sent < s.total) {
+				return "sending " + formatRateFromPerSecond(s.sendRate)
+			}
+			return "sending request bodies"
+		}
+		if s.activity.confirming > 0 {
+			return "awaiting storage"
+		}
+		if s.activity.requests > 0 {
+			return "connecting"
+		}
+		if s.inputClosed && s.inFlight > 0 {
+			return "awaiting confirmation"
+		}
+		if sent > s.transferred && s.sendRate > 0 {
+			return "sending " + formatRateFromPerSecond(s.sendRate)
+		}
+		if s.activity.reading > 0 && s.source != "file" && !s.inputClosed {
+			if s.source == "archive" {
+				switch s.activity.archiveStage {
+				case archiveScanning:
+					return "scanning archive"
+				case archiveReading:
+					return "reading files"
+				}
+				if s.readRate > 0 {
+					return "packing " + formatRateFromPerSecond(s.readRate)
+				}
+				return "packing archive"
+			}
+			if s.readRate > 0 {
+				return "input " + formatRateFromPerSecond(s.readRate)
+			}
+			return "waiting for input"
+		}
 	}
-	if snapshot.retries > 0 && width >= 100 {
-		line += ui.link(fmt.Sprintf(" · %d retries", snapshot.retries))
+	if s.total >= 0 && s.transferred >= s.total && s.rate <= 0 {
+		return ""
 	}
-	return line
+	if s.rate > 0 && !s.stalled {
+		return formatRateFromPerSecond(s.rate)
+	}
+	if s.stalled {
+		return "waiting"
+	}
+	if s.inputClosed {
+		return "input complete"
+	}
+	return "warming up"
+}
+
+// Budget whole fields before drawing a bar. A large byte count, a new retry
+// or a long wait label must not push the diagnosis off the right edge.
+func (ui *transferUI) formatTransfer(s transferProgressSnapshot, width int) string {
+	known := s.total >= 0
+	stored := max(0, s.transferred)
+	sent := stored
+	if s.kind == "upload" {
+		sent = max(sent, s.bodySentBytes)
+	}
+	if known {
+		sent = min(sent, s.total)
+		stored = min(stored, s.total)
+	}
+	showSent := sent > stored
+	ratio := 1.0
+	if s.total > 0 {
+		ratio = float64(sent) / float64(s.total)
+	}
+	var primary, amount, confirmed, input string
+	if known {
+		percent := ratio * 100
+		if sent < s.total {
+			percent = min(99.9, percent)
+		}
+		primary = fmt.Sprintf("%.1f%%", percent)
+		if showSent {
+			primary = "sent " + primary
+		}
+		if len(primary) > width {
+			// Never show unlabelled sent progress as confirmed on tiny screens.
+			short := fmt.Sprintf("%d%%", min(99, int(100*float64(stored)/float64(max(1, s.total)))))
+			if stored == s.total {
+				short = "100%"
+			}
+			if len(short) > width {
+				return ui.spinner(s.tick)
+			}
+			return ui.accentLight(short)
+		}
+		amount = "  " + formatByteSize(sent) + "/" + formatByteSize(s.total)
+	} else {
+		primary = "stored " + formatByteSize(stored)
+		if showSent {
+			primary = "sent " + formatByteSize(sent)
+		}
+		label := "read"
+		if s.source == "archive" {
+			label = "packed"
+		}
+		input = label + " " + formatByteSize(s.readBytes)
+		if sent == 0 && !s.inputClosed && (width < 44 || s.source == "archive") {
+			primary, input = input, ""
+		}
+		if len(primary) > width {
+			if s.bottleneck != "" && len(s.bottleneck) <= width {
+				return ui.accent(s.bottleneck)
+			}
+			label, _, _ := strings.Cut(primary, " ")
+			if len(label)+2 <= width {
+				return ui.spinner(s.tick) + " " + label
+			}
+			return ui.spinner(s.tick)
+		}
+	}
+	if showSent {
+		confirmed = "stored " + formatByteSize(stored)
+	}
+	left := width - len(primary)
+	take := func(field string) string {
+		if field == "" {
+			return ""
+		}
+		n := visibleTerminalWidth(field)
+		if n > left {
+			return ""
+		}
+		left -= n
+		return field
+	}
+	separator := ui.separator()
+	sep := ui.dim(separator)
+	var focus, evidence, rate, eta, retries, parts, active, stream string
+	if s.bottleneck != "" {
+		focus = take(ui.dim(separator+"focus ") + ui.accent(s.bottleneck))
+		if focus == "" {
+			focus = take(" " + ui.accent(s.bottleneck))
+		}
+	}
+	if confirmed != "" {
+		confirmed = take(sep + confirmed)
+	}
+	text := transferRateText(s, sent)
+	if text != "" {
+		rate = take(sep + ui.accent(text))
+	}
+	if rate == "" && strings.HasPrefix(text, "sending ") && s.sendRate > 0 {
+		rate = take(sep + ui.accent(formatRateFromPerSecond(s.sendRate)))
+	}
+	if known {
+		amount = take(amount)
+		if remaining := progressETA(s); remaining > 0 {
+			eta = take(sep + ui.link("eta ~"+formatProgressETA(remaining)))
+		}
+	} else if input != "" {
+		input = take(sep + input)
+	}
+	if s.archiveReadBytes > 0 {
+		input += take(sep + "read " + formatByteSize(s.archiveReadBytes))
+	}
+	if s.retries > 0 {
+		retries = take(ui.link(fmt.Sprintf("%s%d %s", separator, s.retries, pluralizeProgress(int(s.retries), "retry", "retries"))))
+	}
+	if focus != "" && s.bottleneckEvidence != "" {
+		evidence = take(" " + ui.accent(s.bottleneckEvidence))
+	}
+	if !known {
+		if s.archiveEntries > 0 {
+			parts = take(ui.dim(fmt.Sprintf("%s%d %s", separator, s.archiveEntries, pluralizeProgress(int(s.archiveEntries), "entry", "entries"))))
+		}
+		stream = take(ui.accentLight("streaming") + "  ")
+	}
+	if known && s.totalChunks > 0 {
+		parts = take(ui.dim(fmt.Sprintf("%s%d/%d %s", separator, s.completedChunks, s.totalChunks, pluralizeProgress(int(s.totalChunks), "part", "parts"))))
+		if s.inFlight > 0 && !s.waitingForRetry() {
+			active = take(ui.dim(fmt.Sprintf("%s%d active", separator, s.inFlight)))
+		}
+	}
+	prefix := take("  " + ui.progressMark() + " ")
+	if left >= 11 {
+		cells := min((left-3)/4*4, 24)
+		if known {
+			prefix += ui.accent(ui.progressBar(ratio, cells)) + " "
+		} else {
+			prefix += ui.accent(ui.activityBar(s.tick, min(cells, 16))) + " "
+		}
+	}
+	return prefix + stream + ui.accentLight(primary) + amount + confirmed + input + rate + eta + focus + evidence + retries + parts + active
 }
 
 func progressETA(snapshot transferProgressSnapshot) time.Duration {
-	if snapshot.total <= 0 || snapshot.transferred >= snapshot.total {
+	if snapshot.phase != transferPhaseTransferring || snapshot.waitingForRetry() || snapshot.total <= 0 || snapshot.transferred >= snapshot.total {
 		return 0
 	}
 	// TCP ramp-up and the first provider confirmation are not representative
 	// enough for a useful ETA. Learn for three seconds, unless a very fast
 	// transfer has already moved a substantial sample.
-	if snapshot.phaseElapsed < 3*time.Second && snapshot.transferred < 64*1024*1024 {
+	if snapshot.phaseElapsed < 3*time.Second && snapshot.transferred-snapshot.baselineBytes < 64*1024*1024 {
 		return 0
 	}
 	remaining := float64(snapshot.total - snapshot.transferred)
@@ -1129,18 +1418,15 @@ func progressETA(snapshot transferProgressSnapshot) time.Duration {
 			}
 		}
 	}
-	if snapshot.source != "file" && snapshot.readRate > 0 && snapshot.readBytes < snapshot.total {
+	if !snapshot.inputClosed && snapshot.source != "file" && snapshot.readRate > 0 && snapshot.readBytes < snapshot.total {
 		inputRemaining := float64(snapshot.total - snapshot.readBytes)
 		inputETA := time.Duration(inputRemaining / snapshot.readRate * float64(time.Second))
 		if inputETA > eta {
 			eta = inputETA
 		}
 	}
-	if snapshot.confirmationLatency > 0 {
-		latencyFloor := snapshot.confirmationLatency
-		if snapshot.inFlight > 0 {
-			latencyFloor /= 2
-		}
+	if eta > 0 && snapshot.confirmationLatency > 0 && snapshot.inFlight > 0 {
+		latencyFloor := snapshot.confirmationLatency / 2
 		if latencyFloor > eta {
 			eta = latencyFloor
 		}
@@ -1151,19 +1437,15 @@ func progressETA(snapshot transferProgressSnapshot) time.Duration {
 	return eta
 }
 
-func (ui *transferUI) finishLine(success bool, lastRate float64, now time.Time) {
+func (ui *transferUI) finishLine(success bool, snapshot transferProgressSnapshot, now time.Time) {
 	ui.finalizeSummary(now)
-	snapshot := ui.snapshot(now, lastRate, 0, 0, false, 0)
 	averageRate := confirmedAverageRate(snapshot)
 	if ui.plain {
 		result := "failure"
 		if success {
 			result = "success"
 		}
-		semantics := "provider_confirmed"
-		if ui.kind == "download" {
-			semantics = "disk_written"
-		}
+		semantics := ui.progressSemantics()
 		fields := []string{
 			"result=" + result,
 			"progress_semantics=" + semantics,
@@ -1194,18 +1476,39 @@ func (ui *transferUI) finishLine(success bool, lastRate float64, now time.Time) 
 		verb := "stored"
 		if ui.kind == "download" {
 			verb = "saved"
+			if ui.source == "stdout" {
+				verb = "written"
+			}
 		}
-		line := ui.success(ui.successMark() + " complete")
-		line += ui.dim(" · ") + formatByteSize(transferred) + " " + verb
-		line += ui.dim(" · ") + formatProgressElapsed(elapsed)
+		width := ui.currentWidth()
+		line := ui.success(ui.successMark())
+		if width == 1 && !ui.unicode {
+			line = ui.success("+")
+		} else if width >= 12 {
+			line = ui.success(ui.successMark() + " complete")
+		}
+		if width >= 14 {
+			line = "  " + line
+		}
+		avg := ""
 		if averageRate > 0 {
-			line += ui.dim(" · ") + ui.accent(formatRateFromPerSecond(averageRate)+" avg")
+			avg = ui.accent(formatRateFromPerSecond(averageRate) + " avg")
 		}
-		ui.writeStyledLineLocked(now, "  "+line)
-		ui.clearTabProgressLocked()
-		return
+		ui.writeStyledLineLocked(now, ui.fitProgressFields(width, line, formatByteSize(transferred)+" "+verb, ui.dim(formatProgressElapsed(elapsed)), avg))
+	} else {
+		width := ui.currentWidth()
+		label := " confirmed"
+		if ui.kind == "download" {
+			label = " written"
+		}
+		line := ui.failure(ui.failureMark())
+		if width >= 20 {
+			line = "  " + ui.failure(ui.failureMark()+" transfer stopped")
+		} else if width >= 9 {
+			line = ui.failure(ui.failureMark() + " stopped")
+		}
+		ui.writeStyledLineLocked(now, ui.fitProgressFields(width, line, ui.dim(formatByteSize(transferred)+label)))
 	}
-	ui.writeStyledLineLocked(now, "  "+ui.failure(ui.failureMark()+" transfer stopped")+ui.dim(" · "+formatByteSize(transferred)+" confirmed"))
 	ui.clearTabProgressLocked()
 }
 
@@ -1221,18 +1524,21 @@ func (ui *transferUI) renderDynamic(now time.Time, line string) {
 		ui.lastRenderedAt = now
 		return
 	}
+	width := ui.currentWidth()
+	line = ui.trimVisible(line, width)
 	visible := visibleTerminalWidth(line)
-	padding := ui.lastLineWidth - visible
-	if padding < 0 {
-		padding = 0
-	}
+	padding := max(0, min(width, ui.lastLineWidth)-visible)
 	fmt.Fprintf(ui.writer, "\r%s%s", line, strings.Repeat(" ", padding))
 	ui.lastLineWidth = visible
 }
 
+const progressTimestamp = "2006-01-02T15:04:05.000Z07:00"
+
 func (ui *transferUI) writeStyledLineLocked(now time.Time, line string) {
-	if ui.lines {
-		fmt.Fprintf(ui.writer, "%s %s\n", now.Format("2006-01-02T15:04:05.000Z07:00"), line)
+	width, layout := ui.lineLayout(now)
+	line = ui.trimVisible(line, width)
+	if layout != "" {
+		fmt.Fprintf(ui.writer, "%s %s\n", now.Format(layout), line)
 		return
 	}
 	fmt.Fprintln(ui.writer, line)
@@ -1242,7 +1548,7 @@ func (ui *transferUI) clearDynamicLocked() {
 	if ui.lastLineWidth <= 0 {
 		return
 	}
-	fmt.Fprintf(ui.writer, "\r%s\r", strings.Repeat(" ", ui.lastLineWidth))
+	fmt.Fprintf(ui.writer, "\r%s\r", strings.Repeat(" ", min(ui.lastLineWidth, ui.currentWidth())))
 	ui.lastLineWidth = 0
 }
 
@@ -1256,25 +1562,61 @@ func (ui *transferUI) currentName() string {
 }
 
 func (ui *transferUI) currentWidth() int {
-	width := ui.width()
-	if width < 40 {
-		return 40
-	}
-	if width > 180 {
-		return 180
-	}
+	width, _ := ui.lineLayout(time.Now())
 	return width
 }
 
+// Keep full timestamps in redirected logs. On a TTY, reserve space for the
+// status itself rather than wrapping a timestamp onto a second line.
+func (ui *transferUI) lineLayout(now time.Time) (int, string) {
+	width := max(1, ui.width())
+	if !ui.lines {
+		return width, ""
+	}
+	if !ui.terminal {
+		return width, progressTimestamp
+	}
+	n := len(progressTimestamp)
+	if _, offset := now.Zone(); offset == 0 {
+		n -= len("07:00") // UTC uses Z instead of a numeric offset.
+	}
+	if width >= n+1+24 {
+		return width - n - 1, progressTimestamp
+	}
+	if width >= len(time.TimeOnly)+1+12 {
+		return width - len(time.TimeOnly) - 1, time.TimeOnly
+	}
+	return width, ""
+}
+
+var terminalCells = displaywidth.Options{ControlSequences: true}
+
+func visibleTerminalWidth(value string) int {
+	return terminalCells.String(value)
+}
+
+// Paths and server-supplied names are data, not terminal instructions.
+func terminalText(value string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) || r == '\u2028' || r == '\u2029' {
+			return '?'
+		}
+		return r
+	}, value)
+}
+
 func (ui *transferUI) trimVisible(value string, width int) string {
-	if width <= 0 || utf8.RuneCountInString(value) <= width {
+	if width <= 0 {
+		return ""
+	}
+	if len(value) <= width {
 		return value
 	}
-	if width <= 3 {
-		return strings.Repeat(".", width)
+	tail := "..."
+	if width <= len(tail) {
+		tail = ""
 	}
-	runes := []rune(value)
-	return string(runes[:width-3]) + "..."
+	return terminalCells.TruncateString(value, width, tail)
 }
 
 func (ui *transferUI) progressBar(ratio float64, width int) string {
@@ -1393,6 +1735,8 @@ func (ui *transferUI) failure(value string) string {
 	return ansiBoldRed + value + ansiReset
 }
 
+const progressStallDelay = 3 * time.Second
+
 func (r *progressRateEstimator) reset(now time.Time, bytes int64) {
 	r.base = progressRateSample{at: now, bytes: bytes}
 	r.advances = r.advances[:0]
@@ -1411,6 +1755,11 @@ func (r *progressRateEstimator) observe(now time.Time, bytes int64) (float64, bo
 		return 0, false
 	}
 	if bytes > r.lastBytes {
+		if now.Sub(r.lastAdvance) >= progressStallDelay {
+			// Use the gap as part of the next measurement. Dropping this
+			// advance would hide rates forever on slow, bursty transfers.
+			r.reset(r.lastAdvance, r.lastBytes)
+		}
 		r.lastAdvance = now
 		r.lastBytes = bytes
 		r.advances = append(r.advances, progressRateSample{at: now, bytes: bytes})
@@ -1435,9 +1784,9 @@ func (r *progressRateEstimator) observe(now time.Time, bytes int64) (float64, bo
 			}
 		}
 	}
-	stalled := bytes > 0 && now.Sub(r.lastAdvance) >= 3*time.Second
+	stalled := now.Sub(r.lastAdvance) >= progressStallDelay
 	if stalled {
-		return r.smoothed, true
+		return 0, true
 	}
 	return r.smoothed, false
 }
@@ -1474,25 +1823,6 @@ func formatProgressElapsed(elapsed time.Duration) string {
 		return elapsed.Round(100 * time.Millisecond).String()
 	}
 	return formatProgressETA(elapsed)
-}
-
-func visibleTerminalWidth(value string) int {
-	width := 0
-	escape := false
-	for _, r := range value {
-		if escape {
-			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
-				escape = false
-			}
-			continue
-		}
-		if r == '\x1b' {
-			escape = true
-			continue
-		}
-		width++
-	}
-	return width
 }
 
 func uploadProgressSource(src *sourceFile) string {
@@ -1533,6 +1863,8 @@ func (u *uploader) startUploadProgress(src *sourceFile) *transferUI {
 	if !ui.enabled {
 		return nil
 	}
+	ui.archiveDiagnostics = src.archiveDiagnostics
+	ui.directInput = src.readerAt != nil
 	u.ui = ui
 	ui.start()
 	return ui
@@ -1562,9 +1894,18 @@ func (u *uploader) configureUploadProgress(src *sourceFile) {
 		activeRoutes = 1
 	}
 	parallel := uploadProgressParallel(u, src, totalChunks)
-	parts := formatByteSize(u.opts.chunkSize) + " parts"
-	if totalChunks >= 0 {
+	var parts string
+	switch {
+	case totalChunks < 0:
+		parts = "parts up to " + formatByteSize(u.opts.chunkSize)
+	case totalChunks == 0:
+		parts = "0 parts"
+	case totalChunks == 1:
+		parts = "1 part"
+	case total%u.opts.chunkSize == 0:
 		parts = fmt.Sprintf("%d × %s", totalChunks, formatByteSize(u.opts.chunkSize))
+	default:
+		parts = fmt.Sprintf("%d parts · %s max", totalChunks, formatByteSize(u.opts.chunkSize))
 	}
 	plan := fmt.Sprintf("%d %s · up to %d parallel · %s",
 		activeRoutes,

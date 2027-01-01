@@ -988,14 +988,14 @@ func (u *uploader) tryRecoverFinalization(ctx context.Context, urls *urlCapture,
 }
 
 func retryBackoff(attempt int) time.Duration {
-	if attempt <= 0 {
-		return defaultBackoffBase
+	// Resume can keep retrying for hours. Stop doubling at the cap, before
+	// a large shift can overflow a duration and turn a retry into a busy loop.
+	delay := defaultBackoffBase
+	for attempt > 1 && delay < defaultBackoffMax {
+		delay *= 2
+		attempt--
 	}
-	delay := defaultBackoffBase * time.Duration(1<<uint(attempt-1))
-	if delay > defaultBackoffMax {
-		return defaultBackoffMax
-	}
-	return delay
+	return min(delay, defaultBackoffMax)
 }
 
 func sleepContext(ctx context.Context, d time.Duration) error {

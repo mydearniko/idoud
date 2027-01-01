@@ -65,21 +65,21 @@ func terminalTabProgressPercent(snapshot transferProgressSnapshot) (int, bool) {
 	}
 	// The request body reaching the network is not upload completion. Reserve
 	// 100% for provider-confirmed storage, matching the detailed CLI display.
-	if snapshot.kind == "upload" && completed >= snapshot.total && snapshot.transferred < snapshot.total {
-		value = 99
+	if snapshot.transferred < snapshot.total {
+		value = min(99, value)
 	}
 	return value, true
 }
 
 func terminalTabProgressForSnapshot(snapshot transferProgressSnapshot) (terminalTabProgressState, int) {
 	value, determinate := terminalTabProgressPercent(snapshot)
-	if snapshot.retries > 0 || snapshot.stalled {
+	if snapshot.waitingForRetry() || snapshot.stalled {
 		return terminalTabProgressWarning, value
 	}
 	switch snapshot.phase {
 	case transferPhasePlanning, transferPhaseConnecting:
 		return terminalTabProgressIndeterminate, 0
-	case transferPhaseTransferring, transferPhaseFinalizing, transferPhaseSaving:
+	case transferPhaseVerifying, transferPhaseTransferring, transferPhaseFinalizing, transferPhaseSaving:
 		if determinate {
 			return terminalTabProgressNormal, value
 		}

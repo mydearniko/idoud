@@ -153,6 +153,8 @@ its existing `--verbose` meaning.
   configured `GOMEMLIMIT`. When only two buffers fit, an unknown-length
   stream can read one byte ahead to use both while waiting for replies.
   `-M`/`--stream-memory` overrides the automatic buffer budget.
+- A single upload path must point to a regular file. For a named pipe use
+  `idoud --stdin < my-pipe` instead of passing the pipe as a filename.
 - Piped stdin is an automatic upload input, so `producer | idoud` needs no
   stdin flag or filename. When the name is automatic—or `-n`/`--name` is
   extensionless—the CLI incrementally inspects a replayable in-memory prefix,
@@ -175,8 +177,8 @@ its existing `--verbose` meaning.
   multiple operands default to `archive.tar.lz4`.
   Absolute source paths are never stored in the tar. Symlinks are preserved
   rather than followed. Duplicate top-level names receive a free suffix
-  (`~2`, `~3`, ...). LZ4 compression runs concurrently across the available CPU
-  capacity. The CLI reads files ahead in parallel, including files smaller
+  (`~2`, `~3`, ...). LZ4 compression uses parallel workers when CPU and memory
+  allow. The CLI reads files ahead in parallel, including files smaller
   than 64 KiB, and reuses their buffers in tar order. Larger files that do
   not fit a buffer stream directly. Read-ahead scales down with available
   memory and switches to sequential reads on very-low-memory systems.
@@ -202,18 +204,47 @@ its existing `--verbose` meaning.
 - Diagnostics go to stderr. Successful machine-readable output stays isolated
   on stdout.
 - Interactive terminals get a compact idoud-styled transfer display on stderr.
+  When samples repeatedly point to the same stage, `focus` identifies it:
+  `input` for stdin, `disk` for file I/O, `network` for HTTP transfer,
+  `provider` while waiting for a response after sending, and `output` when
+  writing to stdout. For `-z`, waiting for compressed data alone is not
+  evidence of a slow disk: the tar writer must also be waiting for file input.
+  `cpu` compares process CPU time to the available CPU count, Go parallelism
+  and, on Linux, the tightest visible cgroup quota, including fractional CPUs.
+  `memory` indicates proximity to the Go memory limit or pressure in a Linux
+  cgroup. An idle stdin pipe, a blocked stdout or all requests waiting on the
+  same I/O stage take priority over memory occupied by buffers.
+  These are hints, not measurements of hardware saturation. Ambiguous
+  samples leave out the hint. The layout keeps the hint ahead of optional
+  details and the bar as the terminal narrows. `--progress=plain` also
+  reports `bottleneck_confidence` and `bottleneck_evidence` with each hint.
   One progressive heading gains the name, size, and route plan as they become
   available, then remains as the single summary above the progress bar.
+  For `-D` the live heading shows the actual local path. When `-O` renames
+  the file, it shows `original → destination` if both fit. `-O -` shows
+  `original → stdout` instead.
   Uploads show smooth, retry-safe request-body progress as `sent` and separately
   show provider-confirmed `stored` bytes, so retry traffic is never double
-  counted or mistaken for durability. Download progress counts bytes written to
-  the resumable part file. Rates use rolling byte windows, known-size ETAs
-  include slow stdin input, and finalization/file sync remain separate phases.
+  counted or mistaken for durability. Download progress counts writes to the
+  resumable part file or, with `-O -`, bytes accepted by stdout in order
+  (`progress_semantics=stdout_written`), not prefetched ranges in memory.
+  On resume, saved ranges count only after verification. They do not raise
+  the transfer rate, even when verification overlaps new downloads.
+  Rates use rolling byte windows, known-size ETAs include slow stdin input,
+  and verification, finalization and file sync remain separate phases.
+  `waiting to retry` means the transfer is paused for a retry or server
+  cooldown. The retry count remains visible after work resumes.
+- For `-z`, `read` counts original file contents and `packed` counts compressed
+  bytes delivered to the uploader. The display distinguishes scanning paths,
+  reading files and packing. In `--progress=plain`, `archive_entries` counts
+  tar entries, `archive_read_bytes` excludes headers and zero filling, and
+  `packed_bytes` is the compressed stream size so far.
 - Unknown-size stdin and `-z` streams show read/packed, sent, and confirmed
   stored bytes, rate, activity, and retries without inventing a percentage or ETA.
   Redirected stderr remains quiet in the default `auto` mode, `--no-progress`
   disables the display, and `NO_COLOR` preserves the layout without terminal
-  colors.
+  colors. `IDOUD_ASCII=1` switches the progress symbols and separators to
+  ASCII without transliterating filenames or paths.
 - Windows Terminal v1.6+ automatically mirrors interactive transfer state into
   its tab progress ring and Windows taskbar through OSC 9;4, for both native
   Windows and WSL sessions. Planning, connection setup, and unknown-size
@@ -227,14 +258,21 @@ its existing `--verbose` meaning.
   control sequences.
 - `--progress=lines` (or `-g lines`) keeps the interactive spinner, progress
   bar, rate, ETA, part counts, and completion layout, but writes every refresh
-  as a separate timestamped line without cursor-control sequences. Unchanged
-  snapshots are collapsed to a one-second heartbeat. It remains enabled when
-  stderr is redirected, and `IDOUD_PROGRESS=lines` selects it by default.
+  as a separate line without cursor-control sequences. Narrow terminals show
+  just the time or omit the timestamp to make room for the status. Redirected
+  stderr keeps full timestamps. Unchanged snapshots are collapsed to a
+  one-second heartbeat. `IDOUD_PROGRESS=lines` selects this mode by default.
 - `--non-interactive` (or `--progress=plain`) emits timestamped, ANSI-free,
   line-oriented progress to stderr even when redirected. It separately reports
   request-body bytes, fully written request bodies, provider-confirmed bytes,
   rolling and end-to-end rates, active requests, retries, confirmation latency,
-  and ETA. `IDOUD_PROGRESS=plain` enables the same mode for services and scripts.
+  and ETA. `active_requests` excludes parts waiting for a retry or a worker.
+  `state=retrying` identifies a current pause, while `retries` is cumulative.
+  A failed or canceled transfer ends with `state=stopped` and the final byte
+  counts before `event=complete result=failure`. `IDOUD_PROGRESS=plain`
+  enables the same mode for services and scripts.
+  `-g`, `-q` and `-N` override `IDOUD_PROGRESS`. A non-empty
+  `IDOUD_NO_PROGRESS` disables the display regardless of the chosen mode.
 - Known random-access files start their final range inside the initial bounded
   concurrency window. This avoids a cold serial final request while preserving
   the server-advertised concurrency ceiling and durable-confirmation semantics.
@@ -247,10 +285,13 @@ its existing `--verbose` meaning.
 
 ## Automation
 
-`--output url` is the default and prints one URL (upload) or output path
-(download). `--output none` suppresses success output when only the exit status
-matters. `--output json` or `--json` emits one schema-versioned JSON document
-for success, help, and errors.
+By default, uploads print one URL and file downloads print the saved path.
+A download skips the extra path line only when the live progress heading
+already showed the full path on the same terminal. Pipes, command substitution,
+redirected output, `--no-progress`, `--progress=lines` and `--progress=plain`
+still get the path. Pass `-o url` to always print it, even in a terminal.
+`--output none` suppresses success output. `--output json` or `--json` emits
+one schema-versioned JSON document for success, help, and errors.
 
 Capture a complete human- and AI-readable transfer log without disturbing the
 URL or JSON written to stdout:

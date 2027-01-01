@@ -278,7 +278,7 @@ func TestPrepareUploadRefreshesCompletedAutomaticResumeTarget(t *testing.T) {
 	if got := state.Records[resumeID].UploadKey; got != requestKeys[1] {
 		t.Fatalf("persisted upload key=%q, want %q", got, requestKeys[1])
 	}
-	if !strings.Contains(progress.String(), "previous upload is complete · starting a fresh upload") {
+	if !strings.Contains(progress.String(), "previous upload is complete") || !strings.Contains(progress.String(), "starting a fresh upload") {
 		t.Fatalf("progress output missing recovery explanation: %q", progress.String())
 	}
 }

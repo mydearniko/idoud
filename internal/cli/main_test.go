@@ -415,7 +415,29 @@ func TestParseFlagsLineProgressFromEnvironment(t *testing.T) {
 	assertParsedProgressMode(t, []string{"file.bin"}, progressModeLines)
 }
 
+func TestParseFlagsExplicitProgressIgnoresInvalidEnvironmentDefault(t *testing.T) {
+	t.Setenv("IDOUD_PROGRESS", "invalid")
+	t.Setenv("IDOUD_NO_PROGRESS", "")
+	if _, _, err := parseFlags([]string{"file.bin"}); err == nil {
+		t.Fatal("an invalid selected environment mode should fail")
+	}
+	assertParsedProgressMode(t, []string{"-q", "file.bin"}, progressModeNone)
+	assertParsedProgressMode(t, []string{"-N", "file.bin"}, progressModePlain)
+	assertParsedProgressMode(t, []string{"-g", "lines", "file.bin"}, progressModeLines)
+	t.Setenv("IDOUD_NO_PROGRESS", "1")
+	opts, _, err := parseFlags([]string{"file.bin"})
+	if err != nil || transferProgressEnabled(opts) {
+		t.Fatalf("disabled progress must not use the invalid default: %v", err)
+	}
+}
+
 func TestParseFlagsRejectsConflictingProgressModes(t *testing.T) {
+	for _, mode := range []string{"auto", "lines", "plain"} {
+		_, _, err := parseFlags([]string{"-q", "-g", mode, "file.bin"})
+		if err == nil || !strings.Contains(err.Error(), "--progress="+mode) {
+			t.Errorf("-q -g %s: expected conflict naming the actual mode, got %v", mode, err)
+		}
+	}
 	if _, _, err := parseFlags([]string{"--no-progress", "--non-interactive", "file.bin"}); err == nil {
 		t.Fatal("expected conflict between --no-progress and --non-interactive")
 	}

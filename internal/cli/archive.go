@@ -28,8 +28,9 @@ const (
 )
 
 type archivePlan struct {
-	paths  []archivePathSpec
-	report archiveReport
+	paths       []archivePathSpec
+	report      archiveReport
+	diagnostics *archiveDiagnostics
 }
 
 type archivePathSpec struct {
@@ -39,9 +40,14 @@ type archivePathSpec struct {
 	initial   fs.FileInfo
 }
 
-func openArchiveSources(sourcePaths []string, opts options) (*sourceFile, func(), error) {
-	expandedPaths := expandArchivePathPatterns(sourcePaths, runtime.GOOS == "windows")
-	plan, err := prepareArchivePaths(expandedPaths)
+func openArchiveSources(ctx context.Context, sourcePaths []string, opts options) (*sourceFile, func(), error) {
+	progress := transferProgressEnabled(opts)
+	if progress {
+		stop := watchSourcePreparation(opts)
+		defer stop()
+	}
+	expandedPaths := expandArchivePathPatterns(ctx, sourcePaths, runtime.GOOS == "windows")
+	plan, err := prepareArchivePaths(ctx, expandedPaths)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -67,7 +73,10 @@ func openArchiveSources(sourcePaths []string, opts options) (*sourceFile, func()
 	}
 
 	reader, writer := io.Pipe()
-	archiveCtx, cancelArchive := context.WithCancel(context.Background())
+	if progress {
+		plan.diagnostics = &archiveDiagnostics{}
+	}
+	archiveCtx, cancelArchive := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -91,6 +100,7 @@ func openArchiveSources(sourcePaths []string, opts options) (*sourceFile, func()
 		uploadURLParsedByServer: uploadParsed,
 		displayName:             displayName,
 		archive:                 &plan.report,
+		archiveDiagnostics:      plan.diagnostics,
 	}
 
 	var cleanupOnce sync.Once
@@ -104,13 +114,16 @@ func openArchiveSources(sourcePaths []string, opts options) (*sourceFile, func()
 	return src, cleanup, nil
 }
 
-func expandArchivePathPatterns(sourcePaths []string, expandWildcards bool) []string {
+func expandArchivePathPatterns(ctx context.Context, sourcePaths []string, expandWildcards bool) []string {
 	if !expandWildcards {
 		return sourcePaths
 	}
 
 	expanded := make([]string, 0, len(sourcePaths))
 	for _, sourcePath := range sourcePaths {
+		if ctx.Err() != nil {
+			return nil
+		}
 		// Unix shells normally expand these before invoking idoud. Native
 		// Windows shells may pass them through, and '*'/'?' cannot be literal
 		// Windows filename characters, so expanding them here is unambiguous.
@@ -129,7 +142,10 @@ func expandArchivePathPatterns(sourcePaths []string, expandWildcards bool) []str
 	return expanded
 }
 
-func prepareArchivePaths(sourcePaths []string) (*archivePlan, error) {
+func prepareArchivePaths(ctx context.Context, sourcePaths []string) (*archivePlan, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if len(sourcePaths) == 0 {
 		return nil, errMissingInput
 	}
@@ -137,6 +153,9 @@ func prepareArchivePaths(sourcePaths []string) (*archivePlan, error) {
 	plan := &archivePlan{paths: make([]archivePathSpec, 0, len(sourcePaths))}
 	rootNames := make(map[string]int, len(sourcePaths))
 	for _, sourcePath := range sourcePaths {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		absPath, err := filepath.Abs(sourcePath)
 		if err != nil {
 			plan.report.skipped.add(sourcePath, err)
@@ -167,6 +186,9 @@ func prepareArchivePaths(sourcePaths []string) (*archivePlan, error) {
 	}
 	// Reserve all original names before assigning suffixes to duplicates.
 	for i := range plan.paths {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		spec := &plan.paths[i]
 		base := spec.rootName
 		rootNames[base]++
@@ -263,6 +285,17 @@ func waitForArchiveProducer(done <-chan struct{}, grace time.Duration) {
 	}
 }
 
+// A parallel LZ4 writer holds an input and output block per queued job,
+// another pair being written and one input block being filled. Leave room
+// for the uploader and read-ahead; one worker uses the synchronous writer.
+func archiveCompressionWorkers(available int64, cpus int) int {
+	if available <= 0 {
+		return min(2, cpus)
+	}
+	blocks := (available / 4) / int64(lz4.Block4Mb)
+	return int(max(1, min(int64(cpus), (blocks-3)/2)))
+}
+
 func writeTarLZ4Paths(ctx context.Context, dst io.Writer, plan *archivePlan) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -270,19 +303,21 @@ func writeTarLZ4Paths(ctx context.Context, dst io.Writer, plan *archivePlan) err
 	if len(plan.paths) == 0 {
 		return errMissingInput
 	}
+	available := streamMemoryAvailable()
+	cpus := min(runtime.GOMAXPROCS(0), runtime.NumCPU())
 	lz4Writer := lz4.NewWriter(dst)
 	if err := lz4Writer.Apply(
 		lz4.BlockSizeOption(lz4.Block4Mb),
 		lz4.BlockChecksumOption(false),
 		lz4.ChecksumOption(true),
 		lz4.CompressionLevelOption(lz4.Fast),
-		lz4.ConcurrencyOption(0),
+		lz4.ConcurrencyOption(archiveCompressionWorkers(available, cpus)),
 	); err != nil {
 		return fmt.Errorf("configure LZ4 compressor: %w", err)
 	}
 
 	tarWriter := tar.NewWriter(lz4Writer)
-	walkErr := writeTarPaths(ctx, tarWriter, plan)
+	walkErr := writeTarPaths(ctx, tarWriter, plan, automaticArchivePrefetchPolicy(available, cpus))
 	if walkErr != nil {
 		// Concurrent LZ4 may still have compressed blocks queued. Drain those
 		// asynchronously after cancellation so CLI shutdown never waits for the
@@ -361,11 +396,7 @@ func automaticArchivePrefetchPolicy(available int64, gomaxprocs int) archivePref
 	return archivePrefetchPolicy{workers: workers, maxFileBytes: maxFileBytes}
 }
 
-func writeTarPaths(ctx context.Context, tarWriter *tar.Writer, plan *archivePlan) error {
-	if len(plan.paths) == 0 {
-		return errMissingInput
-	}
-	policy := automaticArchivePrefetchPolicy(streamMemoryAvailable(), runtime.GOMAXPROCS(0))
+func writeTarPaths(ctx context.Context, tarWriter *tar.Writer, plan *archivePlan, policy archivePrefetchPolicy) error {
 	if policy.workers <= 0 || policy.maxFileBytes < archiveMinSlotBytes {
 		return writeTarPathsSequential(ctx, tarWriter, plan)
 	}
@@ -473,10 +504,14 @@ func writeTarPathSequential(ctx context.Context, tarWriter *tar.Writer, sourcePa
 }
 
 func writeTarPathsSequential(ctx context.Context, tarWriter *tar.Writer, plan *archivePlan) error {
-	w := archiveWriter{tar: tarWriter, report: &plan.report}
+	w := archiveWriter{tar: tarWriter, report: &plan.report, diagnostics: plan.diagnostics}
+	plan.diagnostics.setStage(archiveScanning)
 	err := plan.walk(ctx, func(entry archiveOrderedEntry) error {
-		return w.write(ctx, entry)
+		err := w.write(ctx, entry)
+		plan.diagnostics.setStage(archiveScanning)
+		return err
 	})
+	plan.diagnostics.setStage(archivePacking)
 	return w.result(ctx, err)
 }
 

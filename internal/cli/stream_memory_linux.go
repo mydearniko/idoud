@@ -10,10 +10,15 @@ import (
 	"strings"
 )
 
+const cgroupRoot = "/sys/fs/cgroup"
+
 func platformStreamMemoryAvailable() int64 {
 	host := linuxMemAvailable()
-	cgroup := linuxCgroupMemoryAvailable()
-	return minimumPositiveInt64(host, cgroup)
+	group := cgroupMemory(cgroupRoot, linuxCgroupMembership())
+	if group.limit == 0 {
+		return host
+	}
+	return minimumPositiveInt64(host, max(1, group.limit-group.current))
 }
 
 func linuxMemAvailable() int64 {
@@ -36,44 +41,60 @@ func linuxMemAvailable() int64 {
 	return 0
 }
 
-func linuxCgroupMemoryAvailable() int64 {
-	// cgroup v2. Use the process-relative path first, then the common root path.
-	v2Paths := []string{"/sys/fs/cgroup"}
-	if data, err := os.ReadFile("/proc/self/cgroup"); err == nil {
-		for _, line := range strings.Split(string(data), "\n") {
-			parts := strings.SplitN(line, ":", 3)
-			if len(parts) == 3 && parts[0] == "0" && parts[1] == "" {
-				rel := strings.TrimPrefix(filepath.Clean("/"+parts[2]), "/")
-				v2Paths = append([]string{filepath.Join("/sys/fs/cgroup", rel)}, v2Paths...)
-				break
-			}
-		}
-	}
-	for _, base := range v2Paths {
-		if available := cgroupLimitAvailable(filepath.Join(base, "memory.max"), filepath.Join(base, "memory.current")); available > 0 {
-			return available
-		}
-	}
+func linuxCgroupMembership() string {
+	data, _ := os.ReadFile("/proc/self/cgroup")
+	return string(data)
+}
 
-	// cgroup v1, including a process-relative memory controller path.
-	v1Paths := []string{"/sys/fs/cgroup/memory"}
-	if data, err := os.ReadFile("/proc/self/cgroup"); err == nil {
-		for _, line := range strings.Split(string(data), "\n") {
-			parts := strings.SplitN(line, ":", 3)
-			if len(parts) != 3 || !containsCSVField(parts[1], "memory") {
-				continue
+func cgroupPaths(membership, controller string) (v1, v2 string) {
+	for line := range strings.SplitSeq(membership, "\n") {
+		parts := strings.SplitN(line, ":", 3)
+		if len(parts) != 3 {
+			continue
+		}
+		if parts[0] == "0" && parts[1] == "" {
+			v2 = parts[2]
+		} else if containsCSVField(parts[1], controller) {
+			v1 = parts[2]
+		}
+	}
+	return v1, v2
+}
+
+func walkCgroup(base, relative string, visit func(string)) {
+	base = filepath.Clean(base)
+	for dir := filepath.Join(base, filepath.Clean("/"+relative)); ; dir = filepath.Dir(dir) {
+		visit(dir)
+		if dir == base {
+			return
+		}
+	}
+}
+
+// Keep usage paired with its own limit. An unlimited child can still be
+// constrained by its parent; pick the smallest remaining headroom.
+func cgroupMemory(root, membership string) processMemory {
+	v1, v2 := cgroupPaths(membership, "memory")
+	var best processMemory
+	inspect := func(base, relative, limitName, usageName string) {
+		walkCgroup(base, relative, func(dir string) {
+			limit, ok := readCgroupNumber(filepath.Join(dir, limitName))
+			// v2 uses "max", v1 uses a page-rounded value close to MaxInt64.
+			if ok && limit > 0 && limit < 1<<60 {
+				used, ok := readCgroupNumber(filepath.Join(dir, usageName))
+				if ok && (best.limit == 0 || limit-used < best.limit-best.current) {
+					best = processMemory{current: used, limit: limit}
+				}
 			}
-			rel := strings.TrimPrefix(filepath.Clean("/"+parts[2]), "/")
-			v1Paths = append([]string{filepath.Join("/sys/fs/cgroup/memory", rel)}, v1Paths...)
-			break
-		}
+		})
 	}
-	for _, base := range v1Paths {
-		if available := cgroupLimitAvailable(filepath.Join(base, "memory.limit_in_bytes"), filepath.Join(base, "memory.usage_in_bytes")); available > 0 {
-			return available
-		}
+	if v1 == "" {
+		inspect(root, v2, "memory.max", "memory.current")
 	}
-	return 0
+	if v1 != "" || v2 == "" {
+		inspect(filepath.Join(root, "memory"), v1, "memory.limit_in_bytes", "memory.usage_in_bytes")
+	}
+	return best
 }
 
 func containsCSVField(raw, want string) bool {
@@ -85,29 +106,11 @@ func containsCSVField(raw, want string) bool {
 	return false
 }
 
-func cgroupLimitAvailable(limitPath, usedPath string) int64 {
-	limitRaw, err := os.ReadFile(limitPath)
+func readCgroupNumber(path string) (int64, bool) {
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return 0
+		return 0, false
 	}
-	limitText := strings.TrimSpace(string(limitRaw))
-	if limitText == "" || limitText == "max" {
-		return 0
-	}
-	limit, err := strconv.ParseInt(limitText, 10, 64)
-	if err != nil || limit <= 0 || limit >= 1<<60 {
-		return 0
-	}
-	usedRaw, err := os.ReadFile(usedPath)
-	if err != nil {
-		return 0
-	}
-	used, err := strconv.ParseInt(strings.TrimSpace(string(usedRaw)), 10, 64)
-	if err != nil || used < 0 {
-		return 0
-	}
-	if used >= limit {
-		return 1
-	}
-	return limit - used
+	value, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
+	return value, err == nil && value >= 0
 }

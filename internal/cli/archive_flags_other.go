@@ -4,4 +4,5 @@ package cli
 
 import "os"
 
-const archiveReadFlags = os.O_RDONLY
+const uploadReadFlags = os.O_RDONLY
+const archiveReadFlags = uploadReadFlags

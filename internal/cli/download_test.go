@@ -228,7 +228,7 @@ func TestDownloadCheckpointVerificationOverlapsDisjointWrites(t *testing.T) {
 		started:  make(chan struct{}),
 		release:  make(chan struct{}),
 	}
-	verifier := startDownloadCheckpointVerification(t.Context(), reader, []protocol.DownloadRange{completed}, state.Completed, state.Digests)
+	verifier := startDownloadCheckpointVerification(t.Context(), reader, []protocol.DownloadRange{completed}, state.Completed, state.Digests, nil)
 	select {
 	case <-reader.started:
 	case <-time.After(time.Second):
@@ -292,7 +292,7 @@ func TestDownloadCheckpointVerificationCancellationLeavesStateReadOnly(t *testin
 		started:  make(chan struct{}),
 		release:  make(chan struct{}),
 	}
-	verifier := startDownloadCheckpointVerification(ctx, reader, []protocol.DownloadRange{completed}, state.Completed, state.Digests)
+	verifier := startDownloadCheckpointVerification(ctx, reader, []protocol.DownloadRange{completed}, state.Completed, state.Digests, nil)
 	select {
 	case <-reader.started:
 	case <-time.After(time.Second):
@@ -333,7 +333,7 @@ func BenchmarkVerifyDownloadCheckpoint(b *testing.B) {
 	}
 	b.SetBytes(plan.Size)
 	for b.Loop() {
-		if err := verifyDownloadCheckpoint(b.Context(), file, plan, &state); err != nil {
+		if err := verifyDownloadCheckpoint(b.Context(), file, plan, &state, nil); err != nil {
 			b.Fatal(err)
 		}
 		if len(state.Completed) != len(plan.Ranges) {
@@ -363,7 +363,7 @@ func TestDownloadCheckpointPreservesVerifiedRangesAcrossInterruptions(t *testing
 			queue.enqueue(plan.Ranges[i], downloadTestRangeDigest(data[i:i+1]))
 			requireNoError(t, queue.flush(), "persist range")
 			got := loadDownloadResumeState(path + ".json")
-			requireNoError(t, verifyDownloadCheckpoint(t.Context(), file, plan, &got), "verify checkpoint")
+			requireNoError(t, verifyDownloadCheckpoint(t.Context(), file, plan, &got, nil), "verify checkpoint")
 			if got.Version != 1 || got.FileID != plan.FileID || got.Size != plan.Size || got.ETag != plan.ETag ||
 				len(got.Completed) != len(state.Completed)+1 || !got.Completed[downloadRangeKey(plan.Ranges[i])] {
 				t.Fatalf("bad checkpoint after range %d: %+v", i, got)
@@ -375,10 +375,10 @@ func TestDownloadCheckpointPreservesVerifiedRangesAcrossInterruptions(t *testing
 	requireNoError(t, os.WriteFile(path, data, 0o600), "damage one byte")
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := verifyDownloadCheckpoint(ctx, file, plan, &state); !errors.Is(err, context.Canceled) || len(state.Completed) != len(data) {
+	if err := verifyDownloadCheckpoint(ctx, file, plan, &state, nil); !errors.Is(err, context.Canceled) || len(state.Completed) != len(data) {
 		t.Fatalf("canceled verification changed progress or returned wrong error: %v", err)
 	}
-	requireNoError(t, verifyDownloadCheckpoint(t.Context(), file, plan, &state), "verify damaged checkpoint")
+	requireNoError(t, verifyDownloadCheckpoint(t.Context(), file, plan, &state, nil), "verify damaged checkpoint")
 	if len(state.Completed) != len(data)-1 || state.Completed[downloadRangeKey(plan.Ranges[3])] {
 		t.Fatal("expected only the damaged byte to require refetch")
 	}
@@ -607,8 +607,18 @@ func TestDownloadResumeOverlapReconcilesBeforeRefetch(t *testing.T) {
 		},
 	}), "seed checkpoint")
 
-	d := &downloader{opts: options{parallel: 2, retries: 0, requestTimeout: time.Second}, client: server.Client()}
+	var log bytes.Buffer
+	ui := newTransferUI(transferUIConfig{enabled: true, plain: true, kind: "download", writer: &log})
+	d := &downloader{opts: options{parallel: 2, retries: 0, requestTimeout: time.Second}, client: server.Client(), ui: ui}
 	requireNoError(t, d.downloadPlanToFile(context.Background(), plan, &downloadDestination{path: outputPath}), "resume download")
+	snapshot := ui.snapshot(time.Now(), 0)
+	snapshot.elapsed = time.Second
+	ui.plainDrawer()(time.Now(), snapshot, true)
+	if !strings.Contains(log.String(), "4B already verified") || strings.Contains(log.String(), "8B already verified") ||
+		!strings.Contains(log.String(), "completed_bytes=12 baseline_bytes=4") || !strings.Contains(log.String(), "completed_average_bps=8 ") ||
+		!strings.Contains(log.String(), "completed_parts=3 total_parts=3") {
+		t.Fatalf("resume counted stale or newly downloaded ranges as verified: %s", log.String())
+	}
 	got, err := os.ReadFile(outputPath)
 	requireNoError(t, err, "read output")
 	if !bytes.Equal(got, payload) {
@@ -733,6 +743,44 @@ func TestRunDownloadUsesPlanRanges(t *testing.T) {
 	}
 	failIf(t, strings.Contains(stderr, "\r") || strings.Contains(stderr, "\x1b["), "plain download stderr contains terminal controls: %q", stderr)
 	failIf(t, rangeRequests.Load() != 4, "rangeRequests=%d after plain download, want 4", rangeRequests.Load())
+}
+
+func TestRunDownloadRedirectedResultModes(t *testing.T) {
+	var hits atomic.Int64
+	server := newDownloadPlanFixture(t, []byte("planned download"), "AbC123", "remote.bin", &hits)
+	defer server.Close()
+	for _, tc := range []struct {
+		args []string
+		mode string
+	}{
+		{[]string{"--no-progress"}, "path"},
+		{[]string{"--progress=lines"}, "path"},
+		{[]string{"-o", "url"}, "path"},
+		{[]string{"-o=none"}, "none"},
+		{[]string{"-o", "json"}, "json"},
+	} {
+		dest := filepath.Join(t.TempDir(), "local file.bin")
+		args := append([]string{"-D", server.URL + "/AbC123/alias", "-O", dest}, tc.args...)
+		code, stdout, stderr := captureRunOutput(t, args)
+		if code != 0 {
+			t.Fatalf("%v: exit %d: %s", tc.args, code, stderr)
+		}
+		switch tc.mode {
+		case "path":
+			if stdout != dest+"\n" {
+				t.Errorf("%v: stdout=%q, want one local path", tc.args, stdout)
+			}
+		case "none":
+			if stdout != "" {
+				t.Errorf("suppressed output: %q", stdout)
+			}
+		case "json":
+			result := decodeJSONEnvelope(t, stdout)
+			if !result.OK || result.Result == nil || result.Result.Path != dest {
+				t.Errorf("JSON download result: %s", stdout)
+			}
+		}
+	}
 }
 
 func TestRunDownloadFallsBackThroughMirrorsInPlanOrder(t *testing.T) {

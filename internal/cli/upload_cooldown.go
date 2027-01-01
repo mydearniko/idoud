@@ -150,7 +150,7 @@ func (s *uploadCooldownSet) remaining(target uploadRouteTarget, now time.Time) t
 	return remaining
 }
 
-func (s *uploadCooldownSet) wait(ctx context.Context, target uploadRouteTarget) error {
+func (s *uploadCooldownSet) wait(ctx context.Context, target uploadRouteTarget, ui *transferUI) error {
 	if s == nil {
 		return nil
 	}
@@ -163,27 +163,17 @@ func (s *uploadCooldownSet) wait(ctx context.Context, target uploadRouteTarget) 
 		if deadline.IsZero() || !deadline.After(now) {
 			return nil
 		}
-		timer := time.NewTimer(deadline.Sub(now))
-		select {
-		case <-ctx.Done():
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-			return ctx.Err()
-		case <-timer.C:
-			// Re-read the shared deadline: another concurrent response may have
-			// extended this scope while the timer was running.
+		if err := ui.waitForRetry(ctx, deadline.Sub(now)); err != nil {
+			return err
 		}
+		// Another response may have extended the deadline while we slept.
 	}
 }
 
 func (u *uploader) waitUploadCooldown(ctx context.Context, target uploadRouteTarget) error {
 	started := time.Now()
 	if u != nil && u.cooldowns != nil {
-		if err := u.cooldowns.wait(ctx, target); err != nil {
+		if err := u.cooldowns.wait(ctx, target, u.ui); err != nil {
 			if d, dbg := time.Since(started), u.dbg; dbg != nil {
 				debugRecordDuration(&dbg.cooldownWaitNanos, &dbg.cooldownWaitCount, &dbg.cooldownWaitMaxNanos, d)
 			}

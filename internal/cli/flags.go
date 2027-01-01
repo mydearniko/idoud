@@ -196,7 +196,8 @@ func parseFlagsWithAutomaticStdin(args []string, automaticStdin bool) (options, 
 	if opts.downloadLimit < 0 {
 		return options{}, "", errors.New("--download-limit must be >= 0")
 	}
-	if outputRaw != unsetOutputModeValue {
+	opts.outputExplicit = outputRaw != unsetOutputModeValue
+	if opts.outputExplicit {
 		mode, parseErr := parseOutputMode(outputRaw)
 		if parseErr != nil {
 			return options{}, "", fmt.Errorf("invalid --output: %w", parseErr)
@@ -208,12 +209,12 @@ func parseFlagsWithAutomaticStdin(args []string, automaticStdin bool) (options, 
 		opts.outputMode = outputModeURL
 	}
 	if jsonOutput {
-		if outputRaw != unsetOutputModeValue && opts.outputMode != outputModeJSON {
+		if opts.outputExplicit && opts.outputMode != outputModeJSON {
 			return options{}, "", fmt.Errorf("--json cannot be combined with --output=%s", opts.outputMode)
 		}
 		opts.outputMode = outputModeJSON
 	}
-	if !progressExplicit {
+	if !progressExplicit && !opts.noProgress && !nonInteractive && strings.TrimSpace(os.Getenv("IDOUD_NO_PROGRESS")) == "" {
 		if envMode := strings.TrimSpace(os.Getenv("IDOUD_PROGRESS")); envMode != "" {
 			progressRaw = envMode
 		}
@@ -229,8 +230,11 @@ func parseFlagsWithAutomaticStdin(args []string, automaticStdin bool) (options, 
 		progress = progressModePlain
 	}
 	if opts.noProgress {
-		if nonInteractive || (progressExplicit && progress != progressModeNone) {
-			return options{}, "", errors.New("--no-progress cannot be combined with plain progress")
+		if nonInteractive {
+			return options{}, "", errors.New("--no-progress cannot be combined with --non-interactive")
+		}
+		if progressExplicit && progress != progressModeNone {
+			return options{}, "", fmt.Errorf("--no-progress cannot be combined with --progress=%s", progress)
 		}
 		progress = progressModeNone
 	}
@@ -536,6 +540,7 @@ DOWNLOAD
 
 OUTPUT
   -o, --output MODE          Success output: url, json, none
+                             Use -o url to always print the saved path after -D
   -j, --json                 Alias for --output=json
   -g, --progress MODE        Progress: auto, lines, plain, none
   -N, --non-interactive      Timestamped ANSI-free progress

@@ -90,7 +90,7 @@ func (d *downloader) waitDownloadRetry(ctx context.Context) error {
 		if delay <= 0 {
 			return nil
 		}
-		if err := sleepContext(ctx, delay); err != nil {
+		if err := d.ui.waitForRetry(ctx, delay); err != nil {
 			return err
 		}
 	}
@@ -389,6 +389,7 @@ type downloadRangeWriter struct {
 	offset  int64
 	onWrite func(int)
 	digest  io.Writer
+	ui      *transferUI
 }
 
 const downloadCopySize = 32 << 10
@@ -475,11 +476,29 @@ func permanentDownloadError(err error) bool {
 	return true
 }
 
+type transferNetworkReader struct {
+	reader io.Reader
+	ui     *transferUI
+}
+
+func (r *transferNetworkReader) Read(p []byte) (int, error) {
+	r.ui.reading.Add(1)
+	n, err := r.reader.Read(p)
+	r.ui.reading.Add(-1)
+	return n, err
+}
+
 func (w *downloadRangeWriter) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
+	if w.ui != nil {
+		w.ui.writing.Add(1)
+	}
 	n, err := w.out.WriteAt(p, w.offset)
+	if w.ui != nil {
+		w.ui.writing.Add(-1)
+	}
 	w.offset += int64(n)
 	if n > 0 {
 		if w.digest != nil {
@@ -501,16 +520,15 @@ func (d *downloader) download(ctx context.Context, raw string) (output string, r
 	if strings.TrimSpace(displayName) == "" {
 		displayName = ref.fileID
 	}
-	progress := newTransferUI(terminalTransferUIConfig(d.opts, "download", "destination", displayName, -1, -1))
+	destination := "destination"
+	if d.opts.downloadStdout {
+		destination = "stdout"
+	}
+	progress := newTransferUI(terminalTransferUIConfig(d.opts, "download", destination, displayName, -1, -1))
 	if progress.enabled {
 		d.ui = progress
 		progress.start()
-		defer func() {
-			progress.stop(retErr == nil)
-			if d.ui == progress {
-				d.ui = nil
-			}
-		}()
+		defer func() { progress.stop(retErr == nil) }()
 	}
 	startedAt := time.Now()
 	if d.opts.resumeTimeout > 0 {
@@ -580,7 +598,7 @@ func (d *downloader) download(ctx context.Context, raw string) (output string, r
 		if d.ui != nil {
 			d.ui.retried()
 		}
-		if err := sleepContext(ctx, delay); err != nil {
+		if err := d.ui.waitForRetry(ctx, delay); err != nil {
 			return "", err
 		}
 	}
@@ -816,6 +834,10 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 			_ = out.Close()
 		}
 	}()
+	if d.ui != nil {
+		d.ui.configure(plan.FileName, plan.Size, int64(len(plan.Ranges)))
+		d.ui.setBaseline(0, 0)
+	}
 	var overlapVerify bool
 	var verifyRanges []protocol.DownloadRange
 	if canResume {
@@ -855,8 +877,9 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 				}
 			}
 		}
-		if !overlapVerify {
-			if err := verifyDownloadCheckpoint(ctx, out, plan, &state); err != nil {
+		if !overlapVerify && len(state.Completed) > 0 {
+			d.ui.setPhase(transferPhaseVerifying)
+			if err := verifyDownloadCheckpoint(ctx, out, plan, &state, d.ui); err != nil {
 				return err
 			}
 		}
@@ -867,14 +890,10 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 	// Workers and probes only read the plan. Filter into a separate slice
 	// only when a checkpoint has ranges to skip.
 	pendingRanges := plan.Ranges
-	var completedBytes, completedRanges int64
 	if len(state.Completed) != 0 {
 		pendingRanges = make([]protocol.DownloadRange, 0, len(plan.Ranges))
 		for _, r := range plan.Ranges {
-			if state.Completed[downloadRangeKey(r)] {
-				completedBytes += r.Size
-				completedRanges++
-			} else {
+			if !state.Completed[downloadRangeKey(r)] {
 				pendingRanges = append(pendingRanges, r)
 			}
 		}
@@ -888,10 +907,7 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if d.ui != nil {
-			d.ui.setBaseline(completedBytes, completedRanges)
-			d.ui.setPhase(transferPhaseSaving)
-		}
+		d.ui.setPhase(transferPhaseSaving)
 		if canResume && part.Size() > plan.Size {
 			if err := out.Truncate(plan.Size); err != nil {
 				return fmt.Errorf("size output: %w", err)
@@ -930,7 +946,7 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 	d.phaseStats.addCheckpoint(time.Since(checkpointStarted))
 	var verifier *downloadCheckpointVerifier
 	if overlapVerify {
-		verifier = startDownloadCheckpointVerification(runCtx, out, verifyRanges, state.Completed, state.Digests)
+		verifier = startDownloadCheckpointVerification(runCtx, out, verifyRanges, state.Completed, state.Digests, d.ui)
 		defer func() {
 			cancelRun()
 			verifier.wait()
@@ -948,10 +964,7 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 			d.phaseStats.probe += time.Since(probeWaitStarted)
 		}
 	}
-	if d.ui != nil {
-		d.ui.setBaseline(completedBytes, completedRanges)
-		d.ui.setPhase(transferPhaseTransferring)
-	}
+	d.ui.setPhase(transferPhaseTransferring)
 
 	commits := downloadCheckpointQueue{checkpoint: &checkpoint, path: statePath, stats: d.phaseStats}
 	var overlapMu sync.Mutex
@@ -971,6 +984,7 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 		return err
 	}
 	if verifier != nil {
+		d.ui.setPhase(transferPhaseVerifying)
 		invalid, verifyErr := verifier.wait()
 		if verifyErr != nil {
 			return verifyErr
@@ -999,14 +1013,9 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 			overlapMu.Unlock()
 
 			refetchRanges := make([]protocol.DownloadRange, 0, len(invalidSet))
-			completedBytes, completedRanges = 0, 0
 			for _, r := range plan.Ranges {
-				key := downloadRangeKey(r)
-				if _, bad := invalidSet[key]; bad {
+				if _, bad := invalidSet[downloadRangeKey(r)]; bad {
 					refetchRanges = append(refetchRanges, r)
-				} else if state.Completed[key] {
-					completedBytes += r.Size
-					completedRanges++
 				}
 			}
 			// Rebuild the durable checkpoint without invalid entries, keeping
@@ -1021,10 +1030,7 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 				return fmt.Errorf("save download checkpoint: %w", err)
 			}
 			d.phaseStats.addCheckpoint(time.Since(checkpointStarted))
-			if d.ui != nil {
-				d.ui.setBaseline(completedBytes, completedRanges)
-				d.ui.setPhase(transferPhaseTransferring)
-			}
+			d.ui.setPhase(transferPhaseConnecting)
 
 			// Stop and join the first probe wave before starting the refetch
 			// wave so a stale probe cannot publish a result into the new wave's
@@ -1039,6 +1045,7 @@ func (d *downloader) downloadPlanToFile(ctx context.Context, plan protocol.Downl
 			if refetchState := d.launchDownloadRouteProbes(refetchProbeCtx, plan, refetchRanges); refetchState != nil {
 				refetchProbes = refetchState.join(runCtx, plan)
 			}
+			d.ui.setPhase(transferPhaseTransferring)
 			commits = downloadCheckpointQueue{checkpoint: &checkpoint, path: statePath, stats: d.phaseStats}
 			if err := d.runDownloadRangeBatch(runCtx, cancelRun, out, plan, refetchRanges, refetchProbes, &commits, false, nil); err != nil {
 				return err
@@ -1269,7 +1276,7 @@ func downloadRangeKey(r protocol.DownloadRange) string {
 // and returns the keys whose local bytes do not match their recorded digest.
 // It never mutates completed or digests, so a caller can run it alongside
 // writes to disjoint ranges.
-func invalidDownloadCheckpointRanges(ctx context.Context, file io.ReaderAt, ranges []protocol.DownloadRange, completed map[string]bool, digests map[string]string) ([]string, error) {
+func invalidDownloadCheckpointRanges(ctx context.Context, file io.ReaderAt, ranges []protocol.DownloadRange, completed map[string]bool, digests map[string]string, ui *transferUI) ([]string, error) {
 	// Keep reads near the sequential frontier and cap scratch space at 512 KiB.
 	workers := min(4, runtime.GOMAXPROCS(0), len(completed), len(ranges))
 	var next atomic.Int64
@@ -1289,7 +1296,12 @@ func invalidDownloadCheckpointRanges(ctx context.Context, file io.ReaderAt, rang
 				}
 				r := ranges[i]
 				key := downloadRangeKey(r)
-				if completed[key] && !downloadRangeDigestMatches(ctx, file, r, digests[key], buf, hasher) {
+				if !completed[key] {
+					continue
+				}
+				if downloadRangeDigestMatches(ctx, file, r, digests[key], buf, hasher) {
+					ui.verifiedRange(r.Size)
+				} else {
 					mu.Lock()
 					invalid = append(invalid, key)
 					mu.Unlock()
@@ -1301,12 +1313,13 @@ func invalidDownloadCheckpointRanges(ctx context.Context, file io.ReaderAt, rang
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	ui.reportResume()
 	return invalid, nil
 }
 
 // Old checkpoints without digests and mismatching local bytes are refetched.
-func verifyDownloadCheckpoint(ctx context.Context, file *os.File, plan protocol.DownloadPlan, state *downloadResumeState) error {
-	invalid, err := invalidDownloadCheckpointRanges(ctx, file, plan.Ranges, state.Completed, state.Digests)
+func verifyDownloadCheckpoint(ctx context.Context, file *os.File, plan protocol.DownloadPlan, state *downloadResumeState, ui *transferUI) error {
+	invalid, err := invalidDownloadCheckpointRanges(ctx, file, plan.Ranges, state.Completed, state.Digests, ui)
 	if err != nil {
 		return err
 	}
@@ -1323,12 +1336,12 @@ type downloadCheckpointVerifier struct {
 	err     error
 }
 
-func startDownloadCheckpointVerification(ctx context.Context, file io.ReaderAt, ranges []protocol.DownloadRange, completed map[string]bool, digests map[string]string) *downloadCheckpointVerifier {
+func startDownloadCheckpointVerification(ctx context.Context, file io.ReaderAt, ranges []protocol.DownloadRange, completed map[string]bool, digests map[string]string, ui *transferUI) *downloadCheckpointVerifier {
 	v := &downloadCheckpointVerifier{}
 	v.wg.Add(1)
 	go func() {
 		defer v.wg.Done()
-		v.invalid, v.err = invalidDownloadCheckpointRanges(ctx, file, ranges, completed, digests)
+		v.invalid, v.err = invalidDownloadCheckpointRanges(ctx, file, ranges, completed, digests, ui)
 	}()
 	return v
 }
@@ -1614,7 +1627,8 @@ func (d *downloader) downloadRangeWithRetryAssigned(ctx context.Context, out io.
 	defer func() {
 		d.downloadRoutes.forward(offer)
 		if d.ui != nil {
-			d.ui.chunkFinished(success)
+			// stdout ranges are only complete once the ordered writer accepts them.
+			d.ui.chunkFinished(success && !d.opts.downloadStdout)
 		}
 	}()
 	r := *assigned
@@ -1622,7 +1636,6 @@ func (d *downloader) downloadRangeWithRetryAssigned(ctx context.Context, out io.
 	var lastErr error
 	for attempt := 0; attempt <= d.opts.retries; attempt++ {
 		tried := make(map[int]struct{}, len(mirrorIndexes))
-		first := true
 		for {
 			if err := ctx.Err(); err != nil {
 				return "", err
@@ -1699,12 +1712,9 @@ func (d *downloader) downloadRangeWithRetryAssigned(ctx context.Context, out io.
 				picker = nil
 			}
 			tried[next] = struct{}{}
-			if !first {
-				if d.ui != nil {
-					d.ui.retried()
-				}
+			if lastErr != nil {
+				d.ui.retried()
 			}
-			first = false
 			before := d.routes.snapshot(origin)
 			started := time.Now()
 			if d.phaseStats != nil && downloadIsMasterFallback(mirror.URL) {
@@ -1783,7 +1793,7 @@ func (d *downloader) downloadRangeWithRetryAssigned(ctx context.Context, out io.
 			stderrLogf("download range retry index=%d attempt=%d/%d delay=%s err=%v", r.Index, attempt+1, d.opts.retries, delay, lastErr)
 		}
 		backoffStarted := time.Now()
-		if err := sleepContext(ctx, delay); err != nil {
+		if err := d.ui.waitForRetry(ctx, delay); err != nil {
 			d.phaseStats.addQueue(time.Since(backoffStarted))
 			return "", err
 		}
@@ -2093,7 +2103,15 @@ func (d *downloader) downloadRangeOnce(ctx context.Context, out io.WriterAt, mir
 			})
 		}
 	}
+	if d.ui != nil {
+		d.ui.downloadRequests.Add(1)
+		defer d.ui.downloadRequests.Add(-1)
+		d.ui.reading.Add(1)
+	}
 	resp, err := d.client.Do(req)
+	if d.ui != nil {
+		d.ui.reading.Add(-1)
+	}
 	if err != nil {
 		if receipt != nil {
 			receipt(0, 0, "", "")
@@ -2154,7 +2172,8 @@ func (d *downloader) downloadRangeOnce(ctx context.Context, out io.WriterAt, mir
 	attemptBytes := int64(0)
 	var lastProgress int64
 	success := false
-	if d.ui != nil {
+	trackFile := d.ui != nil && !d.opts.downloadStdout
+	if trackFile {
 		defer func() {
 			if !success && attemptBytes > 0 {
 				d.ui.addTransferred(-attemptBytes)
@@ -2179,7 +2198,7 @@ func (d *downloader) downloadRangeOnce(ctx context.Context, out io.WriterAt, mir
 			lastProgress = attemptBytes
 			idle.touch()
 		}
-		if d.ui != nil {
+		if trackFile {
 			d.ui.addTransferred(int64(n))
 		}
 	}
@@ -2189,10 +2208,15 @@ func (d *downloader) downloadRangeOnce(ctx context.Context, out io.WriterAt, mir
 	writer := &downloadRangeWriter{out: out, offset: r.Offset, onWrite: track}
 	var hasher hash.Hash
 	if !d.opts.downloadStdout {
+		writer.ui = d.ui
 		hasher = sha256.New()
 		writer.digest = hasher
 	}
-	n, err := copyDownloadRange(writer, resp.Body, r.Size)
+	networkBody := io.Reader(resp.Body)
+	if d.ui != nil {
+		networkBody = &transferNetworkReader{reader: resp.Body, ui: d.ui}
+	}
+	n, err := copyDownloadRange(writer, networkBody, r.Size)
 	received = n
 	if err != nil {
 		return "", err
@@ -2203,7 +2227,7 @@ func (d *downloader) downloadRangeOnce(ctx context.Context, out io.WriterAt, mir
 	// A LimitReader cannot tell us whether the HTTP message ended cleanly.
 	// Check the framing before committing a digest or releasing stdout bytes.
 	var extra [1]byte
-	read, err := io.ReadFull(resp.Body, extra[:])
+	read, err := io.ReadFull(networkBody, extra[:])
 	received += int64(read)
 	if read != 0 {
 		return "", errors.New("mirror returned trailing bytes after range")
@@ -2445,19 +2469,24 @@ func (d *downloader) configureDownloadProgress(plan protocol.DownloadPlan, pendi
 	if d == nil || d.ui == nil {
 		return
 	}
-	d.ui.configure(plan.FileName, plan.Size, int64(len(plan.Ranges)))
 	workers := 0
 	if len(pending) > 0 {
 		workers = d.downloadWorkerCount(plan, pending)
 	}
-	detail := fmt.Sprintf("%d %s · %d workers · %d %s",
+	d.ui.setDownloadPlan(plan, workers)
+}
+
+func (ui *transferUI) setDownloadPlan(plan protocol.DownloadPlan, workers int) {
+	ui.configure(plan.FileName, plan.Size, int64(len(plan.Ranges)))
+	detail := fmt.Sprintf("%d %s · %d %s · %d %s",
 		len(plan.Mirrors),
 		pluralizeProgress(len(plan.Mirrors), "mirror", "mirrors"),
 		workers,
+		pluralizeProgress(workers, "worker", "workers"),
 		len(plan.Ranges),
 		pluralizeProgress(len(plan.Ranges), "part", "parts"),
 	)
-	d.ui.setPlan(detail)
+	ui.setPlan(detail)
 }
 
 // downloadTier is the failover cohort a mirror belongs to. Node mirrors are

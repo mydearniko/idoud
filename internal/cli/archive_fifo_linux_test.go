@@ -3,10 +3,36 @@ package cli
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
+
+func TestUploadFIFOAsFileDoesNotWaitOrSendEmptyData(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "input")
+	requireNoError(t, unix.Mkfifo(name, 0600), "fifo: %v")
+	done := make(chan error, 1)
+	go func() {
+		_, closeInput, err := openSource(t.Context(), name, options{})
+		if closeInput != nil {
+			closeInput()
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "--stdin") {
+			t.Fatalf("FIFO was not rejected with a streaming alternative: %v", err)
+		}
+	case <-time.After(time.Second):
+		if peer, err := os.OpenFile(name, os.O_RDWR, 0); err == nil {
+			peer.Close()
+		}
+		t.Fatal("file upload blocked waiting for a FIFO writer")
+	}
+}
 
 func TestArchiveFileReplacedByPipe(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "data")

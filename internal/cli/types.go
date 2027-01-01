@@ -138,6 +138,7 @@ type options struct {
 	noSubdomains          bool
 	bindInterface         string
 	outputMode            outputMode
+	outputExplicit        bool
 	progressMode          progressMode
 	noProgress            bool
 	speedtest             bool
@@ -169,6 +170,7 @@ type sourceFile struct {
 	displayName             string
 	fromStdin               bool
 	archive                 *archiveReport
+	archiveDiagnostics      *archiveDiagnostics
 	input                   *uploadInput
 	committedChunks         map[int64]struct{}
 	committedMu             sync.Mutex

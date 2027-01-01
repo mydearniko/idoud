@@ -45,7 +45,7 @@ func isVersionCommand(args []string) bool {
 }
 
 func runTransfer(args []string) int {
-	out := newPrimaryOutput(args)
+	var out primaryOutput
 	automaticStdin := canReadAutomaticStdin(os.Stdin)
 
 	if len(args) == 0 && !automaticStdin {
@@ -54,10 +54,8 @@ func runTransfer(args []string) int {
 	}
 
 	opts, filePath, err := parseFlagsWithAutomaticStdin(args, automaticStdin)
-	if opts.downloadStdout {
-		out.mode = outputModeNone
-	}
 	if err != nil {
+		out.mode = detectRequestedOutputMode(args)
 		if errors.Is(err, errHelpAll) {
 			out.printHelp(usageAllText())
 			return 0
@@ -109,7 +107,7 @@ func runTransfer(args []string) int {
 			return 1
 		}
 		strictWriteWallInfo("download", 0, nil, strictRunInfo{OutPath: outputPath})
-		out.printDownloadSuccess(outputPath)
+		out.printDownloadSuccess(outputPath, !opts.outputExplicit && d.ui != nil && d.ui.destinationShown)
 		return 0
 	}
 

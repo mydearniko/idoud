@@ -73,7 +73,10 @@ func TestTerminalTabProgressMapsFullTransferLifecycle(t *testing.T) {
 		{name: "known download", snapshot: transferProgressSnapshot{kind: "download", phase: transferPhaseTransferring, total: 100, transferred: 65}, state: terminalTabProgressNormal, value: 65},
 		{name: "empty transfer", snapshot: transferProgressSnapshot{phase: transferPhaseSaving, total: 0}, state: terminalTabProgressNormal, value: 100},
 		{name: "unknown stream", snapshot: transferProgressSnapshot{kind: "upload", phase: transferPhaseTransferring, total: -1, bodySentBytes: 100}, state: terminalTabProgressIndeterminate},
-		{name: "retry warning", snapshot: transferProgressSnapshot{kind: "download", phase: transferPhaseTransferring, total: 100, transferred: 40, retries: 1}, state: terminalTabProgressWarning, value: 40},
+		{name: "retry warning", snapshot: transferProgressSnapshot{kind: "download", phase: transferPhaseTransferring, total: 100, transferred: 40, retryWaiters: 1}, state: terminalTabProgressWarning, value: 40},
+		{name: "past retry", snapshot: transferProgressSnapshot{kind: "download", phase: transferPhaseTransferring, total: 100, transferred: 60, retries: 1}, state: terminalTabProgressNormal, value: 60},
+		{name: "other worker still active", snapshot: transferProgressSnapshot{kind: "upload", phase: transferPhaseTransferring, total: 100, bodySentBytes: 50, retries: 1, retryWaiters: 1, activity: transferActivity{sending: 1}}, state: terminalTabProgressNormal, value: 50},
+		{name: "last byte of huge file", snapshot: transferProgressSnapshot{kind: "download", phase: transferPhaseTransferring, total: 1 << 55, transferred: 1<<55 - 1}, state: terminalTabProgressNormal, value: 99},
 		{name: "unknown stall warning", snapshot: transferProgressSnapshot{phase: transferPhaseTransferring, total: -1, stalled: true}, state: terminalTabProgressWarning},
 	}
 
@@ -100,11 +103,11 @@ func TestTransferUIEmitsAndClearsTabProgressOnFailure(t *testing.T) {
 		name:        "fixture.bin",
 		total:       100,
 	})
-	ui.start()
 	ui.setPhase(transferPhaseTransferring)
 	ui.chunkStarted()
 	ui.addBodyRead(50)
 	ui.bodyRequestWritten(50)
+	ui.start()
 	ui.stop(false)
 
 	got := output.String()

@@ -52,13 +52,13 @@ func openSource(ctx context.Context, filePath string, opts options) (*sourceFile
 		if len(paths) == 0 {
 			paths = []string{filePath}
 		}
-		return openArchiveSources(paths, opts)
+		return openArchiveSources(ctx, paths, opts)
 	}
 	if opts.stdin {
 		return openStdinSource(ctx, os.Stdin, opts)
 	}
 
-	file, err := os.Open(filePath)
+	file, err := os.OpenFile(filePath, uploadReadFlags, 0)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open file failed: %w", err)
 	}
@@ -77,10 +77,14 @@ func openSource(ctx context.Context, filePath string, opts options) (*sourceFile
 		return nil, nil, fmt.Errorf("%s is a directory; use `idoud -z %s` to upload it as %s", filePath, filePath, archiveName)
 	}
 
+	if !stat.Mode().IsRegular() {
+		_ = file.Close()
+		return nil, nil, errors.New("upload path is not a regular file; pipe its contents to idoud --stdin")
+	}
 	name := sanitizeFilename(opts.nameOverride)
 	if strings.TrimSpace(opts.nameOverride) == "" {
 		name = filepath.Base(filePath)
-	} else if !filenameHasExtension(name) && stat.Mode().IsRegular() {
+	} else if !filenameHasExtension(name) {
 		_, extension, detectErr := sniffFileExtension(io.NewSectionReader(file, 0, stat.Size()))
 		if detectErr != nil {
 			_ = file.Close()
@@ -187,6 +191,10 @@ func openStdinSource(ctx context.Context, stdin *os.File, opts options) (*source
 			sniffReader := stream
 			if opts.stdinSize > 0 {
 				sniffReader = io.LimitReader(stream, opts.stdinSize)
+			}
+			if transferProgressEnabled(opts) {
+				stop := watchSourcePreparation(opts)
+				defer stop()
 			}
 			prefix, extension, err = sniffFileExtension(sniffReader)
 			pipe.prefix = prefix

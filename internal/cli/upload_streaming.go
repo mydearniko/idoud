@@ -251,7 +251,7 @@ readLoop:
 		}
 
 		readStart := time.Now()
-		n, readErr := readStreamPart(d.ctx, src.stream, buf[:int(expected)], nil)
+		n, readErr := u.ui.readStreamPart(d.ctx, src.stream, buf[:int(expected)], nil)
 		if readErr == io.EOF {
 			switch {
 			case n == int(expected) && expected == remaining:
@@ -400,13 +400,20 @@ func (r *preparedBody) detach() {
 
 // Unlike io.ReadFull, preserve producer errors returned with the last byte
 // and distinguish clean EOF from an explicit (possibly wrapped) short read.
-func readStreamPart(ctx context.Context, src io.Reader, dst []byte, onData func()) (int, error) {
+func (ui *transferUI) readStreamPart(ctx context.Context, src io.Reader, dst []byte, onData func()) (int, error) {
 	n, empty := 0, 0
 	for n < len(dst) {
 		if err := ctx.Err(); err != nil {
 			return n, err
 		}
+		if ui != nil {
+			ui.reading.Add(1)
+		}
 		m, err := src.Read(dst[n:])
+		if ui != nil {
+			ui.reading.Add(-1)
+			ui.addRead(int64(m))
+		}
 		n += m
 		if ctx.Err() != nil {
 			return n, ctx.Err()
@@ -495,7 +502,7 @@ func (u *uploader) scatterReadStdin(
 		if pending != nil && len(pool.free) == 0 {
 			if target, allocated := pool.stats(); target == 2 && allocated == target {
 				started := time.Now()
-				prefix, prefixErr = readStreamPart(ctx, src, first[:], flushPending)
+				prefix, prefixErr = u.ui.readStreamPart(ctx, src, first[:], flushPending)
 				if dbg := u.dbg; dbg != nil {
 					debugRecordDuration(&dbg.readNanos, &dbg.readCount, &dbg.readMaxNanos, time.Since(started))
 				}
@@ -532,7 +539,7 @@ func (u *uploader) scatterReadStdin(
 		err = prefixErr
 		if err == nil {
 			var m int
-			m, err = readStreamPart(ctx, src, buf[n:chunkSize], flushPending)
+			m, err = u.ui.readStreamPart(ctx, src, buf[n:chunkSize], flushPending)
 			n += m
 		}
 		if d, dbg := time.Since(readStart), u.dbg; dbg != nil {

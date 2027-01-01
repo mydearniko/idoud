@@ -59,6 +59,10 @@ func (b stdoutRangeBuffer) readFrom(src io.Reader, progress func(int)) (int64, e
 // fetches while the window has room, and a slow consumer cannot grow memory.
 func (d *downloader) downloadPlanToStdout(ctx context.Context, plan protocol.DownloadPlan, out io.Writer) error {
 	if plan.Size == 0 {
+		if d.ui != nil {
+			d.ui.setDownloadPlan(plan, 0)
+			d.ui.setPhase(transferPhaseTransferring)
+		}
 		return ctx.Err()
 	}
 	ranges := plan.Ranges
@@ -98,13 +102,16 @@ func (d *downloader) downloadPlanToStdout(ctx context.Context, plan protocol.Dow
 		cancel(nil)
 		wg.Wait()
 	}()
+	if d.ui != nil {
+		d.ui.setDownloadPlan(plan, workers)
+		d.ui.setPhase(transferPhaseConnecting)
+	}
 	probeStarted := time.Now()
 	probes := d.launchDownloadRouteProbes(ctx, plan, ranges).join(ctx, plan)
 	if d.phaseStats != nil {
 		d.phaseStats.probe += time.Since(probeStarted)
 	}
 	if d.ui != nil {
-		d.ui.configure(plan.FileName, plan.Size, int64(len(ranges)))
 		d.ui.setPhase(transferPhaseTransferring)
 	}
 
@@ -189,7 +196,14 @@ func (d *downloader) downloadPlanToStdout(ctx context.Context, plan protocol.Dow
 				if err := context.Cause(ctx); err != nil {
 					return err
 				}
+				if d.ui != nil {
+					d.ui.writing.Add(1)
+				}
 				n, err := out.Write(buf[:r.Size])
+				if d.ui != nil {
+					d.ui.writing.Add(-1)
+					d.ui.addTransferred(int64(n))
+				}
 				if err != nil {
 					if cause := context.Cause(ctx); cause != nil {
 						return cause
@@ -198,6 +212,9 @@ func (d *downloader) downloadPlanToStdout(ctx context.Context, plan protocol.Dow
 				}
 				if int64(n) != r.Size {
 					return fmt.Errorf("stdout download: %w", io.ErrShortWrite)
+				}
+				if d.ui != nil {
+					d.ui.completedChunks.Add(1)
 				}
 				release(buf)
 				written++

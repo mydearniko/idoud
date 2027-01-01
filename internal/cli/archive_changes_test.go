@@ -55,7 +55,7 @@ func TestArchiveChangedBeforeRead(t *testing.T) {
 			requireNoError(t, os.WriteFile(next, []byte("intact"), 0600), "fixture: %v")
 			plans := make([]*archivePlan, 2)
 			for i := range plans {
-				plan, err := prepareArchivePaths([]string{name, next})
+				plan, err := prepareArchivePaths(t.Context(), []string{name, next})
 				requireNoError(t, err, "plan: %v")
 				plans[i] = plan
 			}
@@ -133,7 +133,7 @@ func TestArchiveFailsOnBrokenOutputOrNoEntries(t *testing.T) {
 	for _, queued := range []bool{false, true} {
 		name := filepath.Join(t.TempDir(), "only")
 		requireNoError(t, os.WriteFile(name, []byte("data"), 0600), "fixture: %v")
-		plan, err := prepareArchivePaths([]string{name})
+		plan, err := prepareArchivePaths(t.Context(), []string{name})
 		requireNoError(t, err, "plan: %v")
 		r, w := io.Pipe()
 		requireNoError(t, r.Close(), "close reader: %v")
@@ -159,7 +159,7 @@ func TestArchiveLiveFileCopy(t *testing.T) {
 				data := bytes.Repeat([]byte{0xab}, 2*archiveCopyBufferSize+37)
 				requireNoError(t, os.WriteFile(name, data, 0600), "file: %v")
 				requireNoError(t, os.WriteFile(next, []byte("intact"), 0600), "file: %v")
-				plan, err := prepareArchivePaths([]string{name, next})
+				plan, err := prepareArchivePaths(t.Context(), []string{name, next})
 				requireNoError(t, err, "plan: %v")
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
@@ -177,6 +177,7 @@ func TestArchiveLiveFileCopy(t *testing.T) {
 						return io.ErrClosedPipe
 					}
 				}}
+				plan.diagnostics = &archiveDiagnostics{}
 				err = packTestArchive(ctx, plan, sink, queued)
 				if change == "output failure" || change == "cancel" {
 					want := io.ErrClosedPipe
@@ -198,6 +199,13 @@ func TestArchiveLiveFileCopy(t *testing.T) {
 					}
 				} else if plan.report.changed.count != 1 || plan.report.partial.count != 0 {
 					t.Fatalf("expected a growth warning: %s", &warnings)
+				}
+				wantRead := len(data) + len("intact")
+				if change == "shrink" {
+					wantRead = cut + len("intact")
+				}
+				if got := plan.diagnostics.readBytes.Load(); got != int64(wantRead) || plan.diagnostics.entries.Load() != 2 {
+					t.Fatalf("source bytes=%d, want %d without tar padding or zero-filled tail", got, wantRead)
 				}
 				tr := tar.NewReader(&sink.Buffer)
 				assertTarFile(t, tr, filepath.Base(name), data)
@@ -281,7 +289,7 @@ func TestArchiveAmbiguousNames(t *testing.T) {
 	}
 
 	for _, queued := range []bool{false, true} {
-		specs, err := prepareArchivePaths(operands)
+		specs, err := prepareArchivePaths(t.Context(), operands)
 		requireNoError(t, err, "prepare: %v")
 		var output bytes.Buffer
 		w := tar.NewWriter(&output)

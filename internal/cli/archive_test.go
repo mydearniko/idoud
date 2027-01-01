@@ -50,12 +50,12 @@ func TestExpandArchivePathPatternsForWindowsShells(t *testing.T) {
 
 	}
 	pattern := filepath.Join(parent, "*.txt")
-	expanded := expandArchivePathPatterns([]string{pattern}, true)
+	expanded := expandArchivePathPatterns(t.Context(), []string{pattern}, true)
 
 	want := []string{filepath.Join(parent, "alpha.txt"), filepath.Join(parent, "beta.txt")}
 	failIf(t, len(expanded) != len(want) || expanded[0] != want[0] || expanded[1] != want[1], "expanded=%q, want %q", expanded, want)
 
-	unexpanded := expandArchivePathPatterns([]string{pattern}, false)
+	unexpanded := expandArchivePathPatterns(t.Context(), []string{pattern}, false)
 
 	failIf(t, len(unexpanded) != 1 || unexpanded[0] != pattern, "unexpanded=%q, want literal pattern %q", unexpanded, pattern)
 }
@@ -248,6 +248,32 @@ func TestArchiveSourceSkipsMissingOperands(t *testing.T) {
 	}
 }
 
+func TestArchiveCanceledBeforePreparation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	src, cleanup, err := openSource(ctx, t.TempDir(), options{archive: true})
+	if cleanup != nil {
+		cleanup()
+	}
+	if src != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled archive started a producer: src=%v err=%v", src != nil, err)
+	}
+}
+
+func TestArchiveCompressionFitsMemoryAndCPU(t *testing.T) {
+	for _, cpus := range []int{1, 8, 256} {
+		for _, mib := range []int64{1, 32, 96, 128, 256, 512, 4096} {
+			workers := archiveCompressionWorkers(mib<<20, cpus)
+			if workers < 1 || workers > cpus || workers > 1 && int64(2*workers+3)*int64(lz4.Block4Mb) > (mib<<20)/4 {
+				t.Fatalf("%d MiB free, %d CPUs: unsafe LZ4 queue of %d workers", mib, cpus, workers)
+			}
+			if cpus > 1 && mib >= 256 && workers == 1 {
+				t.Fatalf("unnecessarily serial compression with %d MiB free", mib)
+			}
+		}
+	}
+}
+
 func TestAutomaticArchivePrefetchPolicyIsResourceBounded(t *testing.T) {
 	if got := automaticArchivePrefetchPolicy(63*1024*1024, 64); got.workers != 0 {
 		t.Fatalf("very-low-memory policy=%+v, want sequential mode", got)
@@ -323,7 +349,7 @@ func TestPrefetchedMultiPathTarMatchesSequentialTar(t *testing.T) {
 	requireNoError(t, os.WriteFile(firstPath, bytes.Repeat([]byte("first-prefetch-data"), 8192), 0o640), "")
 	requireNoError(t, os.WriteFile(secondPath, bytes.Repeat([]byte("second-prefetch-data"), 8192), 0o600), "")
 
-	paths, err := prepareArchivePaths([]string{secondPath, firstPath})
+	paths, err := prepareArchivePaths(t.Context(), []string{secondPath, firstPath})
 	requireNoError(t, err, "")
 
 	build := func(prefetched bool) []byte {

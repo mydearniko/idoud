@@ -275,14 +275,21 @@ func TestStreamRetryAfterEarlyHTTP2Rejection(t *testing.T) {
 	// An unqualified 503 takes the primary out of service. Serve the
 	// fallback on the same local listener, with the same TLS certificate.
 	opts := options{serverBase: mustParseURL(t, s.URL), chunkSize: int64(len(data)), parallel: 1, retries: 1, speedtest: true}
-	u := &uploader{opts: opts, client: s.Client()}
+	ui := newTransferUI(transferUIConfig{enabled: true, kind: "upload", source: "stdin", total: int64(len(data))})
+	u := &uploader{opts: opts, client: s.Client(), ui: ui}
 	u.configureUploadBodies(src)
+	ui.setPhase(transferPhaseTransferring)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	err := u.uploadPreparedChunkWithRetry(ctx, src, preparedChunk{buf: data, size: len(data)}, false, newURLCapture(src))
 	requireNoError(t, err, "retry: %v")
 	if requests.Load() != 2 {
 		t.Fatalf("expected a rejection and one replay, got %d requests", requests.Load())
+	}
+	progress := ui.snapshot(time.Now(), 0)
+	if progress.bodySentBytes != int64(len(data)) || progress.transferred != progress.bodySentBytes ||
+		progress.bodyReadBytes <= progress.bodySentBytes || progress.retries != 1 || progress.activity.requests != 0 {
+		t.Fatalf("replay traffic leaked into unique progress: %+v", progress)
 	}
 }
 

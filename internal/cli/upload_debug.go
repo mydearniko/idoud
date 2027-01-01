@@ -606,9 +606,6 @@ func (u *uploader) debugAddRead(n int64) {
 		atomic.AddInt64(&dbg.readBytes, n)
 		dbg.markRead(time.Now())
 	}
-	if ui := u.ui; ui != nil {
-		ui.addRead(n)
-	}
 }
 
 func (u *uploader) debugMarkStdinClosed(eof bool) {

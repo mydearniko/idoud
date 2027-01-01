@@ -76,7 +76,7 @@ func (u *uploader) prepareUpload(ctx context.Context, src *sourceFile) error {
 			u.logf("upload prepare found a completed automatic resume target; refreshed the resume key")
 			if u.ui != nil {
 				u.ui.retried()
-				u.ui.emitInfo("resume", "previous upload is complete · starting a fresh upload")
+				u.ui.emitInfo("resume", "previous upload is complete"+u.ui.separator()+"starting a fresh upload")
 			}
 			continue
 		}
@@ -95,7 +95,7 @@ func (u *uploader) prepareUpload(ctx context.Context, src *sourceFile) error {
 		if u.ui != nil {
 			u.ui.retried()
 		}
-		if err := sleepContext(ctx, delay); err != nil {
+		if err := u.ui.waitForRetry(ctx, delay); err != nil {
 			return err
 		}
 	}

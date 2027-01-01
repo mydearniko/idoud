@@ -174,7 +174,8 @@ func TestDownloadRetriesOnlyTruncatedTail(t *testing.T) {
 				FileID: "Tail01", FileName: "tail.bin", Size: int64(len(payload)), Ranges: srv.order,
 				Mirrors: []protocol.DownloadMirror{{URL: srv.server.URL + "/Tail01/tail.bin", SupportsRange: true, MaxParallel: 3}},
 			}
-			d := &downloader{opts: options{parallel: 3, retries: 1, requestTimeout: time.Second, downloadStdout: stdout}, client: srv.server.Client()}
+			ui := newTransferUI(transferUIConfig{enabled: true, kind: "download"})
+			d := &downloader{opts: options{parallel: 3, retries: 1, requestTimeout: time.Second, downloadStdout: stdout}, client: srv.server.Client(), ui: ui}
 			var got bytes.Buffer
 			if stdout {
 				requireNoError(t, d.downloadPlanToStdout(t.Context(), plan, &got), "stdout: %v")
@@ -184,6 +185,10 @@ func TestDownloadRetriesOnlyTruncatedTail(t *testing.T) {
 				data, err := os.ReadFile(dst.path)
 				requireNoError(t, err, "read: %v")
 				got.Write(data)
+			}
+			s := ui.snapshot(time.Now(), 0)
+			if s.retries != 1 || s.transferred != int64(len(payload)) || s.completedChunks != 3 || s.inFlight != 0 || s.retryWaiters != 0 {
+				t.Fatalf("one tail retry must not inflate progress or leave pending work: %+v", s)
 			}
 			if !bytes.Equal(got.Bytes(), payload) || hits[0].Load() != 1 || hits[1].Load() != 1 || hits[2].Load() != 2 {
 				t.Fatalf("output=%q requests=%d/%d/%d", got.Bytes(), hits[0].Load(), hits[1].Load(), hits[2].Load())
@@ -332,12 +337,18 @@ func TestDownloadStdoutCreatesNoFilesystemPaths(t *testing.T) {
 	requireNoError(t, err, "getwd")
 	requireNoError(t, os.Chdir(dir), "chdir")
 	t.Cleanup(func() { _ = os.Chdir(old) })
-	exitCode, stdout, stderr := captureRunOutput(t, []string{
-		"--download", "--server", srv.server.URL, "--parallel", "2",
-		"--download-output", "-", srv.server.URL + "/Nofs1/nofs.bin",
-	})
-	failIf(t, exitCode != 0, "exit=%d stderr=%q", exitCode, stderr)
-	failIf(t, stdout != string(payload), "stdout=%q want %q", stdout, payload)
+	for _, mode := range []string{"auto", "plain"} {
+		exitCode, stdout, stderr := captureRunOutput(t, []string{
+			"--download", "--server", srv.server.URL, "--parallel", "2", "--progress", mode,
+			"--download-output", "-", srv.server.URL + "/Nofs1/nofs.bin",
+		})
+		failIf(t, exitCode != 0, "exit=%d stderr=%q", exitCode, stderr)
+		failIf(t, stdout != string(payload), "stdout=%q want %q", stdout, payload)
+		want := fmt.Sprintf("event=complete result=success progress_semantics=stdout_written completed_bytes=%d", len(payload))
+		if mode == "plain" && (!strings.Contains(stderr, want) || strings.Contains(stderr, "disk_written")) {
+			t.Fatalf("stdout progress: %s", stderr)
+		}
+	}
 	entries, err := os.ReadDir(dir)
 	requireNoError(t, err, "readdir")
 	failIf(t, len(entries) != 0, "created files: %v", entries)
@@ -348,6 +359,8 @@ func TestDownloadStdoutRejectsIncompatibleFlags(t *testing.T) {
 		{"--download", "--download-output", "-", "--output", "json", "AbC123"},
 		{"--download", "--download-output", "-", "--json", "AbC123"},
 		{"-D", "-O", "-", "-R", "1s", "AbC123"},
+		{"-D", "-O=-", "--invalid", "-o=json", "AbC123"},
+		{"--invalid", "--json", "--download-output=-", "-D", "AbC123"},
 		{"--download-output", "-", "file.bin"},
 	} {
 		exit, stdout, stderr := captureRunOutput(t, args)
@@ -421,6 +434,10 @@ func TestDownloadStdoutHTTP2RangeFallback(t *testing.T) {
 	}
 	const sentinel = "PREFERRED-H2-UNAVAILABLE"
 
+	// Either same-tier probe can win. Make H1 eligible only after a real
+	// H2 range GET, so this always exercises failover, not just H1 startup.
+	h2Requested := make(chan struct{})
+	releaseH1 := sync.OnceFunc(func() { close(h2Requested) })
 	var mu sync.Mutex
 	preferred := make([]stdoutRangeObservation, 0, len(ranges))
 	fallback := make([]stdoutRangeObservation, 0, len(ranges))
@@ -446,6 +463,13 @@ func TestDownloadStdoutHTTP2RangeFallback(t *testing.T) {
 	makeHandler := func(preferredRoute bool) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/v1/health" {
+				if !preferredRoute {
+					select {
+					case <-h2Requested:
+					case <-r.Context().Done():
+						return
+					}
+				}
 				w.WriteHeader(http.StatusOK)
 				return
 			}
@@ -469,6 +493,7 @@ func TestDownloadStdoutHTTP2RangeFallback(t *testing.T) {
 			}
 			if preferredRoute {
 				record(&preferred, r)
+				releaseH1()
 				w.WriteHeader(http.StatusServiceUnavailable)
 				_, _ = w.Write([]byte(sentinel))
 				return

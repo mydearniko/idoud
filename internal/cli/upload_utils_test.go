@@ -33,6 +33,17 @@ func TestAvgRateWindow(t *testing.T) {
 	})
 }
 
+func TestRetryBackoffStaysCappedDuringLongResume(t *testing.T) {
+	if retryBackoff(2) != 2*retryBackoff(1) {
+		t.Fatal("first retry delays did not double")
+	}
+	for _, attempt := range []int{32, 48, 64, 65, 100000} {
+		if got := retryBackoff(attempt); got != defaultBackoffMax {
+			t.Fatalf("attempt %d: delay %s, want %s", attempt, got, defaultBackoffMax)
+		}
+	}
+}
+
 func TestRetryAfterParsingAndDelaySelection(t *testing.T) {
 	now := time.Date(2026, time.July, 16, 12, 0, 0, 0, time.UTC)
 	tests := []struct {

@@ -596,7 +596,7 @@ func TestTransferBodyProgressReaderReportsAttemptOffsets(t *testing.T) {
 	reader := &transferBodyProgressReader{
 		reader:        bytes.NewReader([]byte("abcdefgh")),
 		ui:            ui,
-		chunkIndex:    4,
+		tracker:       ui.bodyProgressTracker(4),
 		contentLength: 8,
 	}
 	buf := make([]byte, 2)
